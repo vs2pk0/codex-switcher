@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { Message } from "@arco-design/web-vue";
 import { t } from "../i18n";
 import {
@@ -27,6 +27,7 @@ type UsageState = {
 };
 
 const states = reactive(new Map<string, UsageState>());
+const deferredRetries = new Map<string, number>();
 const opened = reactive(new Set<string>());
 const tabOrderStorageKey = "codex-switcher:usage-tab-order";
 const tabOrders = ref(readTabOrders());
@@ -172,18 +173,38 @@ function saveSort(): void {
   closeSort();
 }
 
-async function sync(extension: InstalledExtension, state: UsageState, discover = false): Promise<void> {
+function clearDeferredRetry(key: string): void {
+  window.clearTimeout(deferredRetries.get(key));
+  deferredRetries.delete(key);
+}
+
+async function sync(
+  extension: InstalledExtension,
+  state: UsageState,
+  discover = false,
+  retryDeferred = true,
+): Promise<void> {
+  const key = revision(extension);
+  clearDeferredRetry(key);
   if (state.syncing) return;
   state.syncing = true;
   state.error = "";
   try {
     if (discover && extension.usageAppDiscovery) {
       state.apps = await listExtensionUsageApps(extension.id).catch(() => []);
-      if (!props.extensions.some((item) => revision(item) === revision(extension))) return;
+      if (states.get(key) !== state) return;
     }
     const result = await syncExtensionUsage(extension.id);
+    if (states.get(key) !== state) return;
     if (result.applications) state.apps = result.applications;
     state.result = result;
+    const hasRetryableLogs = result.sources
+      ? result.sources.some(({ deferred, missingParent = 0 }) => deferred > missingParent)
+      : result.deferred > 0;
+    if (retryDeferred && hasRetryableLogs && props.active && extension.id === "platform-usage") {
+      // Give active log files time to finish writing before one more scan.
+      deferredRetries.set(key, window.setTimeout(() => void sync(extension, state, false, false), 65_000));
+    }
   } catch (cause) {
     state.error = String(cause);
   } finally {
@@ -193,6 +214,7 @@ async function sync(extension: InstalledExtension, state: UsageState, discover =
 
 watch([() => props.active, () => props.extensions.map(revision).join("|")], ([active]) => {
   const available = new Set(props.extensions.map(revision));
+  for (const key of deferredRetries.keys()) if (!active || !available.has(key)) clearDeferredRetry(key);
   for (const key of states.keys()) if (!available.has(key)) states.delete(key);
   for (const id of opened) {
     if (!props.extensions.some((extension) => extension.id === id)) opened.delete(id);
@@ -205,6 +227,11 @@ watch([() => props.active, () => props.extensions.map(revision).join("|")], ([ac
     void sync(extension, state, true);
   }
 }, { immediate: true });
+
+onBeforeUnmount(() => {
+  for (const key of deferredRetries.keys()) clearDeferredRetry(key);
+  states.clear();
+});
 
 watch(activeTab, (tab) => {
   selection.value = tab?.key ?? "";

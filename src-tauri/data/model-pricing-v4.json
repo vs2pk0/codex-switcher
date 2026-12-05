@@ -1,0 +1,122 @@
+[
+  {
+    "modelId": "codex-auto-review",
+    "displayName": "Codex Auto-review (ChatGPT)",
+    "inputCostPerMillion": "0",
+    "outputCostPerMillion": "0",
+    "cacheReadCostPerMillion": "0",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "gemini-4-argon",
+    "displayName": "Gemini 4 Argon",
+    "inputCostPerMillion": "4.00",
+    "outputCostPerMillion": "20.00",
+    "cacheReadCostPerMillion": "0.20",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "gemini-4-carbon",
+    "displayName": "Gemini 4 Carbon",
+    "inputCostPerMillion": "4.00",
+    "outputCostPerMillion": "20.00",
+    "cacheReadCostPerMillion": "0.20",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "gpt-5.6",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-high",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-low",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-medium",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-minimal",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-sol",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "gpt-5.6-xhigh",
+    "displayName": "GPT-5.6 Sol",
+    "inputCostPerMillion": "5",
+    "outputCostPerMillion": "30",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "6.25"
+  },
+  {
+    "modelId": "grok-4.6-build",
+    "displayName": "Grok 4.6 Build",
+    "inputCostPerMillion": "2",
+    "outputCostPerMillion": "6",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "grok-4.7-build",
+    "displayName": "Grok 4.7 Build",
+    "inputCostPerMillion": "2",
+    "outputCostPerMillion": "6",
+    "cacheReadCostPerMillion": "0.50",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "grok-4.7-build-fast",
+    "displayName": "Grok 4.7 Build Fast",
+    "inputCostPerMillion": "4",
+    "outputCostPerMillion": "12",
+    "cacheReadCostPerMillion": "1",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "minimax-m4",
+    "displayName": "MiniMax M4",
+    "inputCostPerMillion": "0.80",
+    "outputCostPerMillion": "3.10",
+    "cacheReadCostPerMillion": "0.05",
+    "cacheCreationCostPerMillion": "0"
+  },
+  {
+    "modelId": "qwen4-max",
+    "displayName": "Qwen4 Max",
+    "inputCostPerMillion": "1.50",
+    "outputCostPerMillion": "4.50",
+    "cacheReadCostPerMillion": "0.075",
+    "cacheCreationCostPerMillion": "1.875"
+  }
+]

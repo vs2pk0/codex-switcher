@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ref, shallowRef } from "vue";
 import { flattenModels, resolveModelsDevSelection, toModelPricing, type ModelsDevEntry, type ModelsDevResponse, type ModelsDevSyncConfig } from "../modelsDevPricing";
-import type { CodexUsagePricing } from "./usage";
+import { updateModelPricingBatch, type CodexUsagePricing } from "./usage";
 
 export interface ModelsDevSyncState { config: ModelsDevSyncConfig; configPath: string }
 export const modelsDevSyncState = shallowRef<ModelsDevSyncState | null>(null);
@@ -32,7 +32,7 @@ export function fetchModelsDevEntries(force = false): Promise<ModelsDevEntry[]> 
   return fetching;
 }
 export async function importModelsDevPrices(prices: CodexUsagePricing[]): Promise<number> {
-  const changed = await invoke<number>("codex_update_model_pricing_batch", { prices });
+  const changed = await updateModelPricingBatch(prices);
   if (changed > 0) modelsDevPricingRevision.value++;
   return changed;
 }

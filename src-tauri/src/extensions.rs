@@ -732,7 +732,7 @@ pub async fn extension_uninstall(extension_id: String) -> Result<(), String> {
 pub async fn extension_call(
     extension_id: String,
     platform: Option<String>,
-    action: Action,
+    mut action: Action,
 ) -> Result<Value, String> {
     if !valid_id(&extension_id) {
         return Err("插件标识无效。".into());
@@ -775,6 +775,17 @@ pub async fn extension_call(
     };
     if !allowed {
         return Err("插件未提供此功能。".into());
+    }
+    if extension_id == "platform-usage" {
+        if let Action::Usage { query } = &mut action {
+            if query["operation"] == "dashboard" {
+                let pricing = tauri::async_runtime::spawn_blocking(crate::usage::list_model_pricing)
+                    .await
+                    .map_err(|_| "无法加载模型定价。")??;
+                query["modelPricing"] = serde_json::to_value(pricing)
+                    .map_err(|_| "无法读取模型定价。")?;
+            }
+        }
     }
     worker.request(platform.as_deref(), action).await
 }

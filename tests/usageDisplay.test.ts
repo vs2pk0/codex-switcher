@@ -38,12 +38,15 @@ test("display modes change presentation without changing the original count", ()
   assert.equal(formatUsageTokens(count, "localized", "zh-TW"), "3.26億");
   assert.equal(formatUsageTokens(123_456, "localized", "zh-TW"), "12.35萬");
   assert.equal(formatUsageTokens(count, "localized", "en-US"), "326.12M");
+  assert.equal(formatUsageTokens(count, "wanYi", "en-US"), "3.26亿");
+  assert.equal(formatUsageTokens(123_456, "wanYi", "zh-TW"), "12.35萬");
   assert.equal(formatUsageTokens(count, "full", "zh-CN"), "326,123,456");
   assert.equal(count, 326_123_456);
 });
 
 test("invalid persisted modes and absent data have safe defaults", () => {
   for (const value of [null, "", "M", {}, undefined]) assert.equal(normalizeTokenDisplayUnit(value), "compact");
-  for (const value of ["localized", "full", "compact"] as const) assert.equal(normalizeTokenDisplayUnit(value), value);
+  assert.equal(normalizeTokenDisplayUnit(null, "wanYi"), "wanYi");
+  for (const value of ["localized", "wanYi", "full", "compact"] as const) assert.equal(normalizeTokenDisplayUnit(value, "wanYi"), value);
   for (const value of [undefined, NaN, Infinity, -1]) assert.equal(formatUsageTokens(value, "compact", "zh-CN"), "0");
 });

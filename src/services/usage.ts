@@ -1,4 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { ref } from "vue";
+
+export const usagePricingRevision = ref(0);
 
 export interface CodexUsageDashboard {
   summary: CodexUsageSummary;
@@ -154,16 +157,26 @@ export function listModelPricing(): Promise<CodexUsagePricing[]> {
   return invoke("codex_list_model_pricing");
 }
 
-export function updateModelPricing(pricing: CodexUsagePricing): Promise<void> {
-  return invoke("codex_update_model_pricing", { pricing });
+export async function updateModelPricing(pricing: CodexUsagePricing): Promise<void> {
+  await invoke("codex_update_model_pricing", { pricing });
+  usagePricingRevision.value++;
 }
 
-export function deleteModelPricing(modelId: string): Promise<void> {
-  return invoke("codex_delete_model_pricing", { modelId });
+export async function updateModelPricingBatch(prices: CodexUsagePricing[]): Promise<number> {
+  const changed = await invoke<number>("codex_update_model_pricing_batch", { prices });
+  if (changed > 0) usagePricingRevision.value++;
+  return changed;
 }
 
-export function resetModelPricing(): Promise<CodexUsagePricing[]> {
-  return invoke("codex_reset_model_pricing");
+export async function deleteModelPricing(modelId: string): Promise<void> {
+  await invoke("codex_delete_model_pricing", { modelId });
+  usagePricingRevision.value++;
+}
+
+export async function resetModelPricing(): Promise<CodexUsagePricing[]> {
+  const pricing = await invoke<CodexUsagePricing[]>("codex_reset_model_pricing");
+  usagePricingRevision.value++;
+  return pricing;
 }
 
 export function getPricingConfig(): Promise<CodexUsagePricingConfig[]> {

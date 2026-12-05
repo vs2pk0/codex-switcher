@@ -2,6 +2,7 @@
 import UsagePricingSync from "./UsagePricingSync.vue";
 import OpenAiIcon from "./OpenAiIcon.vue";
 import UsageSummaryCards from "./UsageSummaryCards.vue";
+import UsageTokenUnitSelect from "./UsageTokenUnitSelect.vue";
 import UsageTrendChart from "./UsageTrendChart.vue";
 import { modelsDevPricingRevision } from "../services/modelsDev";
 import { calendarDateKey, calendarParts, effectiveTimeZone, formatAppDateTime, formatWallTime, nextCalendarDayStart, parseWallTime, usageCalendarRange } from "../timeZone";
@@ -29,7 +30,8 @@ import {
   formatLocalizedNumber,
   t,
 } from "../i18n";
-import { formatUsageSpeed, usageRequestSpeed, formatUnitPrice, formatUsageTokens, normalizeTokenDisplayUnit, tokenDisplayStorageKey } from "../usageDisplay";
+import { formatUsageSpeed, usageRequestSpeed, formatUnitPrice, formatUsageTokens, tokenDisplayStorageKey } from "../usageDisplay";
+import { useTokenDisplayUnit } from "../services/usagePreferences";
 import {
   DEFAULT_CODEX_INSTANCE_ID,
   instanceDisplayName,
@@ -68,7 +70,7 @@ const props = withDefaults(defineProps<{
 });
 
 const pageSize = ref(20);
-const tokenDisplayUnit = ref(readTokenDisplayUnit());
+const tokenDisplayUnit = useTokenDisplayUnit(tokenDisplayStorageKey, "compact");
 const loading = ref(false);
 const pricingLoading = ref(false);
 const savingPricing = ref(false);
@@ -723,22 +725,6 @@ async function restoreDefaultPricing(): Promise<void> {
   }
 }
 
-function readTokenDisplayUnit() {
-  try {
-    return normalizeTokenDisplayUnit(window.localStorage.getItem(tokenDisplayStorageKey));
-  } catch {
-    return normalizeTokenDisplayUnit(null);
-  }
-}
-
-watch(tokenDisplayUnit, (unit) => {
-  try {
-    window.localStorage.setItem(tokenDisplayStorageKey, unit);
-  } catch {
-    // Display selection still works when local storage is unavailable.
-  }
-});
-
 function formatTokens(value?: number): string {
   return formatUsageTokens(value, tokenDisplayUnit.value, currentLocale());
 }
@@ -887,11 +873,7 @@ onBeforeUnmount(() => {
         <p>{{ t("从本机会话记录汇总 Tokens、缓存复用和预估费用") }}</p>
       </div>
       <div class="usage-controls">
-        <a-select v-model="tokenDisplayUnit" size="mini" class="usage-token-unit" :aria-label="t('Token 显示单位')">
-          <a-option value="compact">K / M / B</a-option>
-          <a-option value="localized">{{ t("万 / 亿") }}</a-option>
-          <a-option value="full">{{ t("完整数字") }}</a-option>
-        </a-select>
+        <UsageTokenUnitSelect v-model="tokenDisplayUnit" />
         <a-select
           v-if="hasManagedInstances"
           :model-value="selectedUsageInstanceId"

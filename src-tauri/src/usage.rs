@@ -319,7 +319,7 @@ struct UsageEventIdentity {
 
 const PROVENANCE_USAGE_CACHE_VERSION: u32 = 4;
 const USAGE_CACHE_VERSION: u32 = 9;
-const PRICING_DEFAULTS_VERSION: u32 = 3;
+const PRICING_DEFAULTS_VERSION: u32 = 4;
 static USAGE_DATA_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn lock_usage_data() -> Result<MutexGuard<'static, ()>, String> {
@@ -2099,8 +2099,8 @@ fn load_pricing() -> Result<Vec<CodexUsagePricing>, String> {
         let applied_version = read_pricing_defaults_version()?;
         let (mut pricing, migrated) = migrate_pricing_defaults(pricing, applied_version);
         pricing.sort_by(|left, right| left.model_id.cmp(&right.model_id));
-        write_pricing(&pricing)?;
         if migrated {
+            write_pricing(&pricing)?;
             write_pricing_defaults_version()?;
         }
         return Ok(pricing);
@@ -2125,22 +2125,28 @@ fn migrate_pricing_defaults(
                 pricing.push(default);
             }
         }
-        return (pricing, true);
+    } else if applied_version < 2 {
+        let previous: Vec<CodexUsagePricing> =
+            serde_json::from_str(include_str!("../data/model-pricing-v1.json"))
+                .expect("valid version 1 pricing snapshot");
+        for default in default_pricing_v3() {
+            if let Some(existing) = pricing.iter_mut().find(|row| row.model_id == default.model_id) {
+                if previous.contains(existing) {
+                    *existing = default;
+                }
+            } else {
+                pricing.push(default);
+            }
+        }
     }
 
-    let previous: Vec<CodexUsagePricing> =
-        serde_json::from_str(include_str!("../data/model-pricing-v1.json"))
-            .expect("valid version 1 pricing snapshot");
-    for default in default_pricing() {
-        if let Some(existing) = pricing
-            .iter_mut()
-            .find(|item| item.model_id == default.model_id)
-        {
-            // Only replace unchanged built-in rows. User prices and display names win.
-            if previous.iter().any(|old| old == existing) {
+    let previous = default_pricing_v3();
+    for default in updated_pricing_v4() {
+        if let Some(existing) = pricing.iter_mut().find(|row| row.model_id == default.model_id) {
+            if previous.contains(existing) {
                 *existing = default;
             }
-        } else {
+        } else if !previous.iter().any(|row| row.model_id == default.model_id) {
             pricing.push(default);
         }
     }
@@ -2322,18 +2328,35 @@ fn apply_pricing_model_source(logs: &mut [ParsedUsageLog], configs: &[CodexUsage
 }
 
 fn default_pricing() -> Vec<CodexUsagePricing> {
+    let mut pricing = default_pricing_v3();
+    for default in updated_pricing_v4() {
+        if let Some(existing) = pricing.iter_mut().find(|row| row.model_id == default.model_id) {
+            *existing = default;
+        } else {
+            pricing.push(default);
+        }
+    }
+    pricing.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    pricing
+}
+
+fn default_pricing_v3() -> Vec<CodexUsagePricing> {
     // Source and license: ../data/README.md. Bundle the full catalog for offline use.
     let mut pricing: Vec<CodexUsagePricing> =
         serde_json::from_str(include_str!("../data/model-pricing.json"))
             .expect("valid bundled model pricing");
     pricing.extend(added_pricing_v3());
-    pricing.sort_by(|left, right| left.model_id.cmp(&right.model_id));
     pricing
 }
 
 fn added_pricing_v3() -> Vec<CodexUsagePricing> {
     serde_json::from_str(include_str!("../data/model-pricing-v3.json"))
         .expect("valid version 3 model prices")
+}
+
+fn updated_pricing_v4() -> Vec<CodexUsagePricing> {
+    serde_json::from_str(include_str!("../data/model-pricing-v4.json"))
+        .expect("valid version 4 model prices")
 }
 
 fn model_pricing_candidates(model_id: &str) -> Vec<String> {
@@ -4529,7 +4552,7 @@ mod tests {
     #[test]
     fn bundled_pricing_contains_all_presets_and_valid_prices() {
         let pricing = default_pricing();
-        assert_eq!(pricing.len(), 240);
+        assert_eq!(pricing.len(), 246);
         let mut ids = HashSet::new();
         for entry in &pricing {
             assert!(ids.insert(entry.model_id.clone()), "duplicate pricing ID");
@@ -4544,6 +4567,8 @@ mod tests {
             "claude-mythos-5-2",
             "gemini-4-argon",
             "gemini-4-carbon",
+            "minimax-m4",
+            "codex-auto-review",
             "deepseek-v4.1-flash",
             "qwen3.8-max",
             "kimi-k3",
@@ -4685,5 +4710,21 @@ mod tests {
         assert!(!pricing.iter().any(|row| row.model_id == "gpt-6.1-sol"));
         assert!(pricing.iter().any(|row| row.model_id == "gpt-6.2-astra"
             && row.cache_read_cost_per_million == "0.40"));
+    }
+
+    #[test]
+    fn version_four_updates_stock_rates_and_keeps_user_choices() {
+        let mut old = default_pricing_v3();
+        old.retain(|row| row.model_id != "gemini-4-argon");
+        let custom = old.iter_mut().find(|row| row.model_id == "gpt-5.6-sol").unwrap();
+        custom.output_cost_per_million = "13".into();
+        let custom = custom.clone();
+        let (pricing, changed) = migrate_pricing_defaults(old, 3);
+        assert!(changed);
+        assert!(pricing.contains(&custom));
+        assert!(!pricing.iter().any(|row| row.model_id == "gemini-4-argon"));
+        assert_eq!(model_pricing("gemini-4-carbon-high", &pricing).input_per_million, 4.0);
+        assert_eq!(model_pricing("gpt-5.6-high", &pricing).output_per_million, 30.0);
+        assert_eq!(model_pricing("minimax-m4", &pricing).cache_read_per_million, 0.05);
     }
 }

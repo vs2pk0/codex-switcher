@@ -152,6 +152,7 @@ export interface UsageSyncResult {
   failed: number;
   completedAt: number;
   applications?: string[];
+  sources?: { app: string; deferred: number; failed: number; missingParent?: number }[];
 }
 
 export function listExtensions(): Promise<InstalledExtension[]> {

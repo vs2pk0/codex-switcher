@@ -1,4 +1,4 @@
-export type TokenDisplayUnit = "compact" | "localized" | "full";
+export type TokenDisplayUnit = "compact" | "localized" | "wanYi" | "full";
 
 export const tokenDisplayStorageKey = "codex-switcher:usage-token-display-unit";
 
@@ -26,8 +26,10 @@ export function formatUnitPrice(value: string): string {
   })}`;
 }
 
-export function normalizeTokenDisplayUnit(value: unknown): TokenDisplayUnit {
-  return value === "localized" || value === "full" ? value : "compact";
+export function normalizeTokenDisplayUnit(value: unknown, fallback: TokenDisplayUnit = "compact"): TokenDisplayUnit {
+  return value === "compact" || value === "localized" || value === "wanYi" || value === "full"
+    ? value
+    : fallback;
 }
 
 /** Display only: the original token count is always used for totals and pricing. */
@@ -41,7 +43,7 @@ export function formatUsageTokens(
     new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(number);
   if (unit === "full") return format(count);
   const chinese = locale.startsWith("zh");
-  const scales: Array<[number, string]> = unit === "localized" && chinese
+  const scales: Array<[number, string]> = unit === "wanYi" || (unit === "localized" && chinese)
     ? [[100_000_000, "亿"], [10_000, "万"]]
     : [[1_000_000_000, "B"], [1_000_000, "M"], [1_000, "K"]];
   for (const [index, [scale, suffix]] of scales.entries()) {

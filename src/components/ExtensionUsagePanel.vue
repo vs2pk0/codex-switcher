@@ -4,9 +4,12 @@ import { currentLocale, formatLocalizedCount, t } from "../i18n";
 import { effectiveTimeZone, formatWallTime } from "../timeZone";
 import { extensionUsageBounds, type UsagePeriod } from "../services/extensionUsageTime";
 import { extensionUsage, usageAppNames, type ExtensionUsage, type InstalledExtension, type UsageSyncResult } from "../services/extensions";
-import { formatUsageTokens, normalizeTokenDisplayUnit, tokenDisplayStorageKey } from "../usageDisplay";
+import { formatUsageTokens } from "../usageDisplay";
+import { usagePricingRevision } from "../services/usage";
+import { useTokenDisplayUnit } from "../services/usagePreferences";
 import UsageAppIcon from "./UsageAppIcon.vue";
 import UsageSummaryCards from "./UsageSummaryCards.vue";
+import UsageTokenUnitSelect from "./UsageTokenUnitSelect.vue";
 import UsageTrendChart from "./UsageTrendChart.vue";
 
 const props = defineProps<{
@@ -51,7 +54,7 @@ const tokenColumns = [
   { key: "cacheRead", title: "缓存命中", width: 100 },
   { key: "cacheWrite", title: "缓存写入", width: 100 },
 ] as const;
-const tokenUnit = ref(normalizeTokenDisplayUnit(undefined));
+const tokenUnit = useTokenDisplayUnit("codex-switcher:extension-usage-token-display-unit", "wanYi");
 const data = ref<ExtensionUsage | null>(null);
 const loading = ref(false);
 const queryError = ref("");
@@ -62,6 +65,32 @@ const zone = effectiveTimeZone;
 const numbers = computed(() => new Intl.NumberFormat(currentLocale()));
 const percent = computed(() => new Intl.NumberFormat(currentLocale(), { style: "percent", maximumFractionDigits: 1 }));
 const errors = computed(() => [...new Set([queryError.value, props.syncError].filter(Boolean))]);
+const syncIssues = computed(() => {
+  const result = props.syncResult;
+  if (!result) return [];
+  const sources = result.sources
+    ?.filter(({ app }) => !props.app || app === props.app)
+    .map(({ deferred, missingParent = 0, ...source }) => ({
+      ...source,
+      deferred: deferred - missingParent,
+      missingParent,
+    }));
+  const issues = [
+    { key: "deferred", label: "部分日志待同步", type: "warning" },
+    { key: "missingParent", label: "缺少原会话的日志", type: "warning" },
+    { key: "failed", label: "日志同步失败", type: "error" },
+  ] as const;
+  return issues.flatMap(({ key, label, type }) => {
+    const count = sources
+      ? sources.reduce((total, source) => total + source[key], 0)
+      : key === "missingParent" ? 0 : result[key];
+    if (!count) return [];
+    const details = sources?.filter((source) => source[key] > 0).map(({ app, [key]: count }) =>
+      `${usageAppNames[app] ?? app} · ${numbers.value.format(count)}`,
+    );
+    return [{ key, label, type, count, details }];
+  });
+});
 const providerOptions = computed(() => [...new Set([...(data.value?.providerOptions ?? []), provider.value])].filter(Boolean));
 const modelOptions = computed(() => [...new Set([...(data.value?.modelOptions ?? []), model.value])].filter(Boolean));
 const statusOptions = computed(() => [...new Set([...(data.value?.statusOptions ?? []), status.value])].filter(Boolean));
@@ -197,21 +226,13 @@ const filters = [period, dates, () => props.app, provider, model, status, zone] 
 watch(filters, () => {
   page.value = 1;
 });
-watch([...filters, page, () => props.active, () => props.syncResult], () => {
+watch([...filters, page, () => props.active, () => props.syncResult, usagePricingRevision], () => {
   if (props.active) void load();
   else {
     generation += 1;
     loading.value = false;
   }
 }, { flush: "post", immediate: true });
-watch(() => props.active, (active) => {
-  if (!active) return;
-  try {
-    tokenUnit.value = normalizeTokenDisplayUnit(window.localStorage.getItem(tokenDisplayStorageKey));
-  } catch {
-    tokenUnit.value = "compact";
-  }
-}, { immediate: true });
 onBeforeUnmount(() => {
   generation += 1;
 });
@@ -252,6 +273,7 @@ onBeforeUnmount(() => {
           class="usage-range-picker"
           size="mini"
         />
+        <UsageTokenUnitSelect v-model="tokenUnit" wan-yi />
         <a-button size="mini" :loading="syncing" @click="emit('sync')">
           <template #icon><icon-refresh /></template>
           {{ t("同步本地用量") }}
@@ -260,8 +282,9 @@ onBeforeUnmount(() => {
     </div>
 
     <a-alert v-for="error in errors" :key="error" type="error">{{ t(error) }}</a-alert>
-    <a-alert v-if="syncResult?.deferred || syncResult?.failed" type="warning">
-      {{ t("部分日志待同步") }} {{ numbers.format(syncResult.deferred + syncResult.failed) }}
+    <a-alert v-for="issue in syncIssues" :key="issue.key" :type="issue.type">
+      {{ t(issue.label) }} {{ numbers.format(issue.count) }}
+      <span v-if="issue.details?.length">（{{ issue.details.join('、') }}）</span>
     </a-alert>
     <a-alert v-if="data?.summary.unpriced" type="info">
       {{ t("未定价的记录数") }} {{ numbers.format(data.summary.unpriced) }}
