@@ -283,13 +283,12 @@ const sortDraftIds = ref<string[]>([]);
 const sortDraftDraggingId = ref("");
 const sortDraftOverId = ref("");
 const currentPage = ref(1);
-let quotaTimer: number | undefined;
-let currentAccountQuotaTimer: number | undefined;
 let quotaCountdownTimer: number | undefined;
 let countdownSettingsPersistTimer: number | undefined;
 let apiKeyBalanceRefreshTimer: number | undefined;
+let appUnmounted = false;
+let settingsReady = false;
 let scheduledQuotaRefreshRunning = false;
-let scheduledCurrentAccountRefreshRunning = false;
 let accountLoadRequested = false;
 let accountLoadPromise: Promise<void> | undefined;
 const nextQuotaRefreshAt = ref(0);
@@ -460,7 +459,8 @@ const updatingResetScheduleIds = ref<string[]>([]);
 const cancellingResetScheduleIds = ref<string[]>([]);
 const deletingResetLogIds = ref<string[]>([]);
 const clearingResetLogs = ref(false);
-let resetExecutionPromise: Promise<void> | undefined;
+let resetExecutionRunning = false;
+const resetRetryAfter = new Map<string, number>();
 let resetStateLoadPromise: Promise<void> | undefined;
 let resetStateOperationTail: Promise<void> = Promise.resolve();
 let resetStatePendingMutations = 0;
@@ -804,6 +804,8 @@ function normalizedNextRefreshAt(value: unknown, minutes: number): number {
 }
 
 function scheduleCountdownSettingsPersist(): void {
+  // 启动时账号和设置并行加载，不能用初始默认值覆盖尚未读回的用户设置。
+  if (appUnmounted || !settingsReady) return;
   if (countdownSettingsPersistTimer) {
     window.clearTimeout(countdownSettingsPersistTimer);
   }
@@ -840,6 +842,7 @@ function scheduleCountdownSettingsPersist(): void {
 function setQuotaNextRefreshAt(value: number, persist = true): void {
   const next = Math.max(0, Math.floor(value || 0));
   nextQuotaRefreshAt.value = next;
+  if (settings.quotaNextRefreshAt === next) return;
   settings.quotaNextRefreshAt = next;
   if (persist) scheduleCountdownSettingsPersist();
 }
@@ -847,6 +850,7 @@ function setQuotaNextRefreshAt(value: number, persist = true): void {
 function setCurrentAccountNextRefreshAt(value: number, persist = true): void {
   const next = Math.max(0, Math.floor(value || 0));
   nextCurrentAccountRefreshAt.value = next;
+  if (settings.currentAccountNextRefreshAt === next) return;
   settings.currentAccountNextRefreshAt = next;
   if (persist) scheduleCountdownSettingsPersist();
 }
@@ -1810,34 +1814,48 @@ async function executeScheduledReset(task: ScheduledReset): Promise<void> {
 }
 
 async function runDueResetTasks(): Promise<void> {
-  if (resetExecutionPromise) return;
-  const hasDueTask = resetState.value.scheduledResets.some(
-    (task) => task.status === "scheduled" && task.scheduledAt <= Date.now(),
-  );
-  if (!hasDueTask) return;
-  resetExecutionPromise = (async () => {
-    while (true) {
-      const task = resetState.value.scheduledResets
-        .filter((item) => item.status === "scheduled" && item.scheduledAt <= Date.now())
-        .sort((left, right) => left.scheduledAt - right.scheduledAt)[0];
-      if (!task) return;
-      const claim = await runResetStateMutation(
-        () => claimCodexScheduledReset(task.id),
-        (result) => result.state,
-        "领取预约任务失败",
-        true,
-      );
-      if (!claim.task) continue;
-      await executeScheduledReset(claim.task);
+  if (resetExecutionRunning || appUnmounted) return;
+  const now = Date.now();
+  const due = resetState.value.scheduledResets
+    .filter((task) => task.status === "scheduled" && task.scheduledAt <= now)
+    .sort((left, right) => left.scheduledAt - right.scheduledAt);
+  const ids = new Set(due.map((task) => task.id));
+  for (const [id, retryAt] of resetRetryAfter) {
+    if (!ids.has(id) || retryAt <= now) resetRetryAfter.delete(id);
+  }
+  if (!ids.size) return;
+
+  // 每轮只处理快照中的每个 ID 一次。后端未领取时可能仍返回同一条待执行记录。
+  resetExecutionRunning = true;
+  try {
+    for (const id of ids) {
+      if (appUnmounted) break;
+      if (resetRetryAfter.has(id)) continue;
+      if (!resetState.value.scheduledResets.some(
+        (task) => task.id === id && task.status === "scheduled" && task.scheduledAt <= Date.now(),
+      )) continue;
+      try {
+        const claim = await runResetStateMutation(
+          () => claimCodexScheduledReset(id),
+          (result) => result.state,
+          "领取预约任务失败",
+          true,
+        );
+        if (!claim.task) {
+          resetRetryAfter.set(id, Date.now() + 30_000);
+          continue;
+        }
+        await executeScheduledReset(claim.task);
+      } catch (error) {
+        resetRetryAfter.set(id, Date.now() + 30_000);
+        Message.error(formatTranslatedText("执行预约任务失败：{error}", {
+          error: errorText(error),
+        }));
+      }
     }
-  })().catch((error) => {
-    Message.error(formatTranslatedText("执行预约任务失败：{error}", {
-      error: errorText(error),
-    }));
-  }).finally(() => {
-    resetExecutionPromise = undefined;
-  });
-  await resetExecutionPromise;
+  } finally {
+    resetExecutionRunning = false;
+  }
 }
 
 function isFreePlanAccount(account: CodexAccount): boolean {
@@ -1992,14 +2010,19 @@ async function loadQuotaListState(account: CodexAccount, force = false): Promise
     delete quotaListStates[account.id];
     return;
   }
-  const previous = quotaListStates[account.id];
+  const existing = quotaListStates[account.id];
+  const previous = existing?.baseUrl === baseUrl ? existing : undefined;
   if (!force && previous?.status === "loading") return;
-  quotaListStates[account.id] = { status: "loading", result: previous?.result ?? null };
+  quotaListStates[account.id] = { baseUrl, status: "loading", result: previous?.result ?? null };
+  const pending = quotaListStates[account.id];
   try {
     const result = await fetchQuotaList(baseUrl, force);
-    quotaListStates[account.id] = { status: "ready", result };
+    if (quotaListStates[account.id] !== pending) return;
+    quotaListStates[account.id] = { baseUrl, status: "ready", result };
   } catch (error) {
+    if (quotaListStates[account.id] !== pending) return;
     quotaListStates[account.id] = {
+      baseUrl,
       status: "error",
       result: previous?.result ?? null,
       error: errorText(error),
@@ -2177,6 +2200,7 @@ async function loadSettings(options: { includeStorage?: boolean } = {}): Promise
     setTimeZone(settings.timeZone);
     if (nextPaths) appPaths.value = nextPaths;
     if (nextBackups) backupFiles.value = nextBackups;
+    settingsReady = true;
     resetQuotaTimer();
     resetCurrentAccountQuotaTimer();
     return true;
@@ -2246,6 +2270,7 @@ async function saveSettings(): Promise<boolean> {
       timeZone: settings.timeZone || "system",
     });
     Object.assign(settings, saved);
+    settingsReady = true;
     savedApiFastMode.value = settings.apiModelSettings.fastMode;
     setLanguage(settings.language);
     setTimeZone(settings.timeZone);
@@ -2264,166 +2289,68 @@ async function saveSettings(): Promise<boolean> {
 }
 
 function resetCurrentAccountQuotaTimer(forceNew = false): void {
-  if (currentAccountQuotaTimer) {
-    window.clearTimeout(currentAccountQuotaTimer);
-    currentAccountQuotaTimer = undefined;
+  if (!settings.monitorQuota || !currentAccount.value) {
+    setCurrentAccountNextRefreshAt(0, false);
+    return;
   }
-  const storedNextAt = settings.currentAccountNextRefreshAt;
-  setCurrentAccountNextRefreshAt(0, false);
-  if (!settings.monitorQuota || !currentAccount.value) return;
   const minutes = clampRefreshMinutes(settings.currentAccountRefreshMinutes);
-  const nextAt = forceNew
-    ? Date.now() + minutes * 60_000
-    : normalizedNextRefreshAt(storedNextAt, minutes);
-  scheduleCurrentAccountQuotaTimer(nextAt);
+  setCurrentAccountNextRefreshAt(normalizedNextRefreshAt(
+    forceNew ? 0 : settings.currentAccountNextRefreshAt, minutes,
+  ));
 }
 
 function resetQuotaTimer(forceNew = false): void {
-  if (quotaTimer) {
-    window.clearTimeout(quotaTimer);
-    quotaTimer = undefined;
-  }
-  const storedNextAt = settings.quotaNextRefreshAt;
-  setQuotaNextRefreshAt(0, false);
   if (!settings.monitorQuota) {
+    setQuotaNextRefreshAt(0, false);
     return;
   }
   const minutes = clampRefreshMinutes(settings.quotaRefreshMinutes);
-  const nextAt = forceNew
-    ? Date.now() + minutes * 60_000
-    : normalizedNextRefreshAt(storedNextAt, minutes);
-  scheduleQuotaTimer(nextAt);
+  setQuotaNextRefreshAt(normalizedNextRefreshAt(forceNew ? 0 : settings.quotaNextRefreshAt, minutes));
 }
 
-function scheduleCurrentAccountQuotaTimer(nextAt: number): void {
-  if (currentAccountQuotaTimer) {
-    window.clearTimeout(currentAccountQuotaTimer);
-    currentAccountQuotaTimer = undefined;
-  }
-  setCurrentAccountNextRefreshAt(nextAt);
-  currentAccountQuotaTimer = window.setTimeout(() => {
-    void runScheduledCurrentAccountQuotaRefresh();
-  }, Math.max(1_000, nextAt - Date.now()));
-}
+// 复用倒计时的秒级检查。最长间隔为 360 天，超过浏览器单次定时器的上限。
+async function refreshOverdueQuotaCountdowns(): Promise<void> {
+  if (appUnmounted || !settings.monitorQuota || scheduledQuotaRefreshRunning ||
+      quotaRefreshingId.value || refreshingAllQuotas.value) return;
+  const now = Date.now();
+  const currentAt = nextCurrentAccountRefreshAt.value;
+  const pageAt = nextQuotaRefreshAt.value;
+  const currentDue = currentAt > 0 && currentAt <= now;
+  const pageDue = pageAt > 0 && pageAt <= now;
+  if (!currentDue && !pageDue) return;
 
-function scheduleQuotaTimer(nextAt: number): void {
-  if (quotaTimer) {
-    window.clearTimeout(quotaTimer);
-    quotaTimer = undefined;
-  }
-  setQuotaNextRefreshAt(nextAt);
-  quotaTimer = window.setTimeout(() => {
-    void runScheduledQuotaRefresh();
-  }, Math.max(1_000, nextAt - Date.now()));
-}
-
-function scheduleNextCurrentAccountQuotaCycle(): void {
-  if (!settings.monitorQuota || !currentAccount.value) {
-    resetCurrentAccountQuotaTimer();
-    return;
-  }
-  scheduleCurrentAccountQuotaTimer(
-    Date.now() + clampRefreshMinutes(settings.currentAccountRefreshMinutes) * 60_000,
-  );
-}
-
-function scheduleNextQuotaCycle(): void {
-  if (!settings.monitorQuota) {
-    resetQuotaTimer();
-    return;
-  }
-  scheduleQuotaTimer(Date.now() + clampRefreshMinutes(settings.quotaRefreshMinutes) * 60_000);
-}
-
-async function runScheduledCurrentAccountQuotaRefresh(): Promise<void> {
-  if (scheduledCurrentAccountRefreshRunning) return;
-  scheduledCurrentAccountRefreshRunning = true;
-  try {
-    await handleRefreshCurrentQuota(false, false);
-  } finally {
-    scheduledCurrentAccountRefreshRunning = false;
-    scheduleNextCurrentAccountQuotaCycle();
-  }
-}
-
-async function runScheduledQuotaRefresh(): Promise<void> {
-  if (scheduledQuotaRefreshRunning) return;
   scheduledQuotaRefreshRunning = true;
+  quotaRefreshingId.value = "__all__";
   try {
-    await handleRefreshAllQuotas(false, false);
+    const current = currentAccount.value;
+    const ids = currentDue && current ? await apiServiceQuotaRefreshAccountIds() : new Set<string>();
+    if (currentDue && current) ids.add(current.id);
+    if (pageDue) {
+      for (const account of pagedAccounts.value) ids.add(account.id);
+    }
+    let attempted = false;
+    for (const id of ids) {
+      if (appUnmounted || !settings.monitorQuota) break;
+      const account = accounts.value.find((item) => item.id === id) ??
+        (currentAccount.value?.id === id ? currentAccount.value : undefined);
+      if (!account || !canShowQuota(account)) continue;
+      attempted = true;
+      quotaRefreshingId.value = id;
+      try {
+        const updated = await refreshCodexQuota(id);
+        if (currentAccount.value?.id === updated.id) currentAccount.value = updated;
+      } catch {
+        // 单个账号刷新失败时继续处理其他账号，下一周期再试。
+      }
+    }
+    if (attempted && !appUnmounted) await loadAccounts();
   } finally {
     scheduledQuotaRefreshRunning = false;
-    scheduleNextQuotaCycle();
-  }
-}
-
-function refreshOverdueQuotaCountdowns(): void {
-  if (!settings.monitorQuota) return;
-  const now = Date.now();
-  if (
-    nextCurrentAccountRefreshAt.value > 0 &&
-    now >= nextCurrentAccountRefreshAt.value &&
-    !scheduledCurrentAccountRefreshRunning
-  ) {
-    void runScheduledCurrentAccountQuotaRefresh();
-  }
-  if (
-    nextQuotaRefreshAt.value > 0 &&
-    now >= nextQuotaRefreshAt.value &&
-    !scheduledQuotaRefreshRunning
-  ) {
-    void runScheduledQuotaRefresh();
-  }
-}
-
-async function handleRefreshCurrentQuota(
-  showMessage = true,
-  updateNextRefresh = true,
-): Promise<void> {
-  if (!settings.monitorQuota || !currentAccount.value) {
-    return;
-  }
-  const current = currentAccount.value;
-  const targetIds = await apiServiceQuotaRefreshAccountIds();
-  if (canShowQuota(current)) targetIds.add(current.id);
-  const targets = [...targetIds]
-    .map((id) => accounts.value.find((account) => account.id === id) ?? (
-      current.id === id ? current : undefined
-    ))
-    .filter((account): account is CodexAccount => Boolean(account))
-    .filter(canShowQuota);
-  if (!targets.length) return;
-  let refreshedCount = 0;
-  let failedCount = 0;
-  try {
-    for (const account of targets) {
-      quotaRefreshingId.value = account.id;
-      try {
-        const updated = await refreshCodexQuota(account.id);
-        refreshedCount += 1;
-        if (currentAccount.value?.id === updated.id) {
-          currentAccount.value = updated;
-        }
-      } catch {
-        failedCount += 1;
-      }
-    }
-    await loadAccounts();
-    if (updateNextRefresh) {
-      resetCurrentAccountQuotaTimer(true);
-    }
-    if (showMessage) {
-      if (failedCount > 0) {
-        Message.warning(`已刷新 ${refreshedCount} 个账号额度，${failedCount} 个失败`);
-      } else {
-        Message.success(refreshedCount > 1 ? `已刷新 ${refreshedCount} 个账号额度` : "当前账号额度已刷新");
-      }
-    }
-  } catch (error) {
-    await loadAccounts();
-    if (showMessage) Message.warning(`当前账号额度刷新失败：${errorText(error)}`);
-  } finally {
     quotaRefreshingId.value = "";
+    if (!appUnmounted) {
+      if (currentDue && currentAt === nextCurrentAccountRefreshAt.value) resetCurrentAccountQuotaTimer(true);
+      if (pageDue && pageAt === nextQuotaRefreshAt.value) resetQuotaTimer(true);
+    }
   }
 }
 
@@ -2447,6 +2374,10 @@ async function handleRefreshToken(account: CodexAccount): Promise<void> {
 }
 
 async function handleRefreshQuota(account: CodexAccount): Promise<void> {
+  if (quotaRefreshingId.value) {
+    Message.info(t("正在刷新"));
+    return;
+  }
   quotaRefreshingId.value = account.id;
   try {
     const updated = await refreshCodexQuota(account.id, true);
@@ -2671,45 +2602,11 @@ async function handleConsumeSelectedResetCredit(): Promise<void> {
   }
 }
 
-async function handleRefreshAllQuotas(
-  showMessage = true,
-  updateNextRefresh = true,
-): Promise<void> {
-  if (!settings.monitorQuota) return;
-  quotaRefreshingId.value = "__all__";
-  let refreshedCount = 0;
-  let failedCount = 0;
-  try {
-    const candidates = pagedAccounts.value.filter(canShowQuota);
-    for (const account of candidates) {
-      quotaRefreshingId.value = account.id;
-      try {
-        await refreshCodexQuota(account.id);
-        refreshedCount += 1;
-      } catch {
-        failedCount += 1;
-      }
-    }
-    await loadAccounts();
-    if (settings.monitorQuota && updateNextRefresh) {
-      resetQuotaTimer(true);
-    }
-    if (showMessage) {
-      if (failedCount > 0) {
-        Message.warning(`已刷新当前页 ${refreshedCount} 个账号额度，${failedCount} 个失败`);
-      } else {
-        Message.success(`已刷新当前页 ${refreshedCount} 个账号额度`);
-      }
-    }
-  } catch (error) {
-    await loadAccounts();
-    if (showMessage) Message.warning(`批量刷新额度失败：${errorText(error)}`);
-  } finally {
-    quotaRefreshingId.value = "";
-  }
-}
-
 async function handleRefreshEveryQuota(): Promise<void> {
+  if (quotaRefreshingId.value) {
+    Message.info(t("正在刷新"));
+    return;
+  }
   if (!settings.monitorQuota) {
     Message.warning("请先在设置中开启额度监控");
     return;
@@ -5052,7 +4949,6 @@ watch(
 
 let stopModelsDevAutoSync: (() => void) | undefined;
 let stopTrackingSystemTimeZone: (() => void) | undefined;
-let appUnmounted = false;
 function registerAppListener(
   promise: Promise<UnlistenFn>,
   assign: (unlisten: UnlistenFn) => void,
@@ -5080,7 +4976,7 @@ onMounted(() => {
   }).catch((error) => console.error("读取更新安装结果失败", error));
   quotaCountdownTimer = window.setInterval(() => {
     nowMs.value = Date.now();
-    refreshOverdueQuotaCountdowns();
+    void refreshOverdueQuotaCountdowns();
     void runDueResetTasks();
   }, 1000);
   apiKeyBalanceRefreshTimer = window.setInterval(() => {
@@ -5205,8 +5101,6 @@ onUnmounted(() => {
   if (viewLoadTimer) window.clearTimeout(viewLoadTimer);
   window.removeEventListener("pointerup", handleSortDraftPointerEnd);
   window.removeEventListener("pointercancel", handleSortDraftPointerEnd);
-  if (quotaTimer) window.clearTimeout(quotaTimer);
-  if (currentAccountQuotaTimer) window.clearTimeout(currentAccountQuotaTimer);
   if (quotaCountdownTimer) window.clearInterval(quotaCountdownTimer);
   if (apiKeyBalanceRefreshTimer) window.clearInterval(apiKeyBalanceRefreshTimer);
   if (countdownSettingsPersistTimer) window.clearTimeout(countdownSettingsPersistTimer);

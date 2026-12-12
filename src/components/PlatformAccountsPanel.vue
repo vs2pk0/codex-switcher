@@ -561,13 +561,17 @@ function saveRefreshSettings(): void {
 }
 
 async function refreshDueQuotas(now: number): Promise<void> {
-  if (loading.value || busy.value || scheduledScopes.value.length ||
+  if (!mounted || loading.value || busy.value || scheduledScopes.value.length ||
       editing.value || dialog.value || refreshSettingsVisible.value || batchImportVisible.value) return;
   const cycles = platformRefreshScopes.flatMap((scope) => {
     const deadline = nextRefreshAt[scope];
     if (!deadline || deadline > now) return [];
     const rows = new Map(rowsForRefresh(scope).map((row) => [row.key, row]));
-    return rows.size ? [{ scope, deadline, rows }] : [];
+    if (!rows.size) {
+      scheduleQuotaRefresh(scope, now);
+      return [];
+    }
+    return [{ scope, deadline, rows }];
   });
   if (!cycles.length) return;
   const rows = [...new Map(cycles.flatMap((cycle) => [...cycle.rows])).values()];

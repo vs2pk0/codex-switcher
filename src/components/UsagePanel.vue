@@ -399,7 +399,7 @@ async function loadUsage(
 ): Promise<void> {
   if (disposed) return;
   const silent = Boolean(options.silent);
-  if (silent && silentLoadInFlight) return;
+  if (silent && (silentLoadInFlight || loading.value)) return;
   presetRefreshPending = false;
   if (silent) silentLoadInFlight = true;
   const notify = options.notify ?? refresh;
@@ -413,6 +413,7 @@ async function loadUsage(
       pageSize: pageSize.value,
       refresh,
     });
+    if (serial !== loadSerial) return;
     let activityError: unknown;
     const nextActivity = await getCodexUsageActivity({
       refresh: false,

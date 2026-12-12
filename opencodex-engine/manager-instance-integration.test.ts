@@ -510,7 +510,7 @@ test("多开实例操作失败时仍清理临时令牌文件并恢复环境", as
   expect(readFileSync(join(source, "auth.json"), "utf8")).toContain("secret");
 });
 
-test("多开实例恢复使用指定 CODEX_HOME 且保留真实全局开关", async () => {
+test("多开实例恢复使用指定 CODEX_HOME 且保留真实全局开关", () => {
   const source = mkdtempSync(join(tmpdir(), "opencodex-instance-restore-source-"));
   const target = mkdtempSync(join(tmpdir(), "opencodex-instance-restore-target-"));
   temporaryRoots.push(source, target);
@@ -525,12 +525,23 @@ test("多开实例恢复使用指定 CODEX_HOME 且保留真实全局开关", as
   const globalConfigPath = join(source, "config.json");
   writeFileSync(globalConfigPath, JSON.stringify(globalConfig));
   writeFileSync(join(target, "config.toml"), 'model_provider = "openai"\n');
-  process.env.OPENCODEX_HOME = source;
-  process.env.CODEX_HOME = target;
-
-  const result = await restoreInstance();
-
-  expect(result.success).toBe(true);
+  // The engine caches CODEX_HOME at import time. Start the helper the same way as the app.
+  const execution = spawnSync(process.execPath, [
+    join(import.meta.dir, "manager-instance-integration.ts"), "restore",
+  ], {
+    encoding: "utf8",
+    timeout: 15_000,
+    env: {
+      ...process.env,
+      OPENCODEX_MANAGER_DEFAULT_INSTANCE: "0",
+      OPENCODEX_MANAGER_SOURCE_HOME: source,
+      OPENCODEX_HOME: join(target, ".switcher-opencodex"),
+      CODEX_HOME: target,
+    },
+  });
+  expect(execution.status, execution.stderr || execution.stdout).toBe(0);
+  const result = JSON.parse(execution.stdout);
+  expect(result.success, result.message).toBe(true);
   expect(JSON.parse(readFileSync(globalConfigPath, "utf8"))).toEqual(globalConfig);
   expect(readFileSync(join(target, "config.toml"), "utf8")).toContain('model_provider = "openai"');
 });

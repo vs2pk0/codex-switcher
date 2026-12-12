@@ -526,7 +526,11 @@ async function loadAllTurnsForPdf(session: CodexSessionRecord): Promise<CodexSes
         allTurns.push(turn);
       }
     }
-    cursor = page.nextCursor ?? null;
+    const next: number | null = page.nextCursor ?? null;
+    if (next !== null && (!Number.isSafeInteger(next) || next <= (cursor ?? 0))) {
+      throw new Error(t("会话分页游标没有继续前进"));
+    }
+    cursor = next;
   } while (cursor !== null);
   return allTurns;
 }

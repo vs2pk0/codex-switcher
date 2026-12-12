@@ -29,6 +29,7 @@ export interface QuotaListStatus {
 }
 
 export interface QuotaListState {
+  baseUrl: string;
   status: "loading" | "ready" | "error";
   result: QuotaListResult | null;
   error?: string;

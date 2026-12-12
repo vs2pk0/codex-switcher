@@ -325,6 +325,7 @@ describe("Codex Switcher account import", () => {
     const sourcePath = join(root, "accounts.json");
     const targetDir = join(root, "target");
     mkdirSync(targetDir, { recursive: true });
+    process.env.OPENCODEX_HOME = targetDir;
     const accessToken = jwt({
       email: "manual@example.com",
       "https://api.openai.com/auth": { chatgpt_account_id: "manual-chatgpt" },
@@ -349,6 +350,8 @@ describe("Codex Switcher account import", () => {
     expect(deleteSwitcherAccount("oauth-one", sourcePath)).toEqual(expect.objectContaining({
       deleted: false,
     }));
+    const saved = JSON.parse(readFileSync(join(targetDir, "config.json"), "utf8"));
+    expect(saved.codexAccounts[0].id).toBe("switcher-oauth-one");
   });
 
   test("recognizes and deletes legacy Switcher imports after provenance migration is initialized", () => {
