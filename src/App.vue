@@ -59,7 +59,7 @@ import {
   setLanguage,
   t,
 } from "./i18n";
-import { additionalQuotaWindows, hasQuotaWindow, quotaWindowForMinutes } from "./quota";
+import { additionalQuotaWindows, formatQuotaRefreshCountdown, hasQuotaWindow, quotaWindowForMinutes } from "./quota";
 import {
   fetchQuotaList,
   type QuotaListState,
@@ -239,6 +239,7 @@ const appUpdateDownloading = ref(false);
 const appUpdateCancelling = ref(false);
 const appUpdateOpening = ref(false);
 const usagePanelMounted = ref(false);
+const platformAccountsPanelMounted = ref(false);
 const extensions = ref<InstalledExtension[]>([]);
 const platformExtensions = computed(() => extensions.value.filter((extension) => extension.enabled !== false && extension.platforms.length));
 const usageExtensions = computed(() => extensions.value.filter((extension) => extension.enabled !== false && extension.usage));
@@ -768,7 +769,7 @@ const editTitle = computed(() => {
 });
 const quotaRefreshCountdown = computed(() => {
   if (!settings.monitorQuota || !settings.showQuotaCountdowns || !nextQuotaRefreshAt.value) return "";
-  return formatCountdown(nextQuotaRefreshAt.value - nowMs.value);
+  return formatQuotaRefreshCountdown(nextQuotaRefreshAt.value - nowMs.value);
 });
 const currentAccountRefreshCountdown = computed(() => {
   if (
@@ -778,7 +779,7 @@ const currentAccountRefreshCountdown = computed(() => {
   ) {
     return "";
   }
-  return formatCountdown(nextCurrentAccountRefreshAt.value - nowMs.value);
+  return formatQuotaRefreshCountdown(nextCurrentAccountRefreshAt.value - nowMs.value);
 });
 const showSortDirection = computed(() => quotaSortModes.has(settings.sortMode));
 
@@ -848,17 +849,6 @@ function setCurrentAccountNextRefreshAt(value: number, persist = true): void {
   nextCurrentAccountRefreshAt.value = next;
   settings.currentAccountNextRefreshAt = next;
   if (persist) scheduleCountdownSettingsPersist();
-}
-
-function formatCountdown(remainingMs: number): string {
-  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-  }
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 function isApiKeyAccount(account: CodexAccount): boolean {
@@ -4944,6 +4934,9 @@ function switchView(view: ActiveView): void {
   if (view === "usage") {
     usagePanelMounted.value = true;
   }
+  if (view === "platforms") {
+    platformAccountsPanelMounted.value = true;
+  }
   if (view === "apiService") {
     apiServicePanelMounted.value = true;
   }
@@ -5485,18 +5478,21 @@ onUnmounted(() => {
       @save="handleSessionDirectorySave"
     />
 
-    <PlatformAccountsPanel
-      v-if="activeView === 'platforms' && platformExtensions.length"
-      :extensions="platformExtensions"
-      :display-text="privacyMasked ? maskDisplayText : undefined"
-      :settings="settings"
-      :viewport-width="viewportWidth"
-      :expanded-layout="expandedLayout"
-      :status-clock-ms="accountStatusClockMs"
-      :download-export="downloadJsonText"
-      @toggle-privacy="privacyMasked = !privacyMasked"
-      @open-badge-style="badgeStyleVisible = true"
-    />
+    <div v-if="platformAccountsPanelMounted && platformExtensions.length" v-show="activeView === 'platforms'">
+      <PlatformAccountsPanel
+        :active="activeView === 'platforms'"
+        :extensions="platformExtensions"
+        :display-text="privacyMasked ? maskDisplayText : undefined"
+        :settings="settings"
+        :viewport-width="viewportWidth"
+        :expanded-layout="expandedLayout"
+        :status-clock-ms="accountStatusClockMs"
+        :now-ms="nowMs"
+        :download-export="downloadJsonText"
+        @toggle-privacy="privacyMasked = !privacyMasked"
+        @open-badge-style="badgeStyleVisible = true"
+      />
+    </div>
 
     <div v-if="usagePanelMounted" v-show="activeView === 'usage'">
       <UsageWorkspace

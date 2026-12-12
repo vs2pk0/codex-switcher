@@ -7094,6 +7094,7 @@ pub fn run() {
             app_update::confirm_update_restart(app.handle());
             start_startup_maintenance(app.handle().clone());
             push::start_push_scheduler(app.handle().clone());
+            extensions::start_warmup_scheduler(app.handle().clone());
             token_keeper::start_token_keeper(app.handle().clone());
             Ok(())
         })
@@ -7288,6 +7289,7 @@ fn shutdown_background_services(app: &AppHandle) {
     api_service::shutdown_api_service(process, download, operation);
     app_update::shutdown_app_update(app.state::<app_update::AppUpdateDownloadState>());
     push::shutdown_push_scheduler(app.state::<push::PushRuntimeState>());
+    extensions::stop_warmup_scheduler();
 }
 
 fn start_startup_maintenance(app: AppHandle) {

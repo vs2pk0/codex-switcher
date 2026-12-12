@@ -15,12 +15,14 @@ use std::{
     },
     time::Duration,
 };
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
     sync::{oneshot, Mutex},
+    task::JoinSet,
 };
 use zip::ZipArchive;
 
@@ -29,6 +31,7 @@ const MAX_WORKER_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+static WARMUP_STOPPED: AtomicBool = AtomicBool::new(false);
 const PUBLIC_KEY: [u8; 32] = [
     0x4f, 0x2a, 0x3a, 0x76, 0xa0, 0xb8, 0xb3, 0x17, 0x84, 0x8a, 0xac, 0x78, 0xa7, 0x4b, 0x4d, 0xee,
     0x28, 0xc8, 0xff, 0xcb, 0x52, 0xc2, 0xbc, 0xe6, 0xf6, 0xe9, 0xd8, 0xca, 0xbe, 0xea, 0xec, 0x4f,
@@ -46,6 +49,8 @@ pub struct Platform {
     icon_png: Option<String>,
     #[serde(default)]
     local_import: bool,
+    #[serde(default)]
+    acp_warmup: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -115,6 +120,14 @@ pub enum Action {
     Refresh {
         account_id: String,
     },
+    WarmupRun {
+        account_id: String,
+    },
+    WarmupSet {
+        account_id: String,
+        automatic: bool,
+    },
+    WarmupDue,
     Edit {
         account_id: String,
         nickname: String,
@@ -513,6 +526,9 @@ impl Worker {
     async fn request(&self, platform: Option<&str>, action: Action) -> Result<Value, String> {
         let duration = match &action {
             Action::LoginFinish { .. } => Duration::from_secs(900),
+            Action::WarmupRun { .. } | Action::WarmupDue => Duration::from_secs(120),
+            // Cursor may renew once and retry the usage request after a 401.
+            Action::Refresh { .. } if platform == Some("cursor") => Duration::from_secs(150),
             Action::Usage { query } if query["operation"] == "sync" => Duration::from_secs(900),
             Action::Usage { .. } => Duration::from_secs(150),
             _ => Duration::from_secs(90),
@@ -555,6 +571,62 @@ pub async fn extension_list() -> Result<Vec<InstalledExtension>, String> {
     tauri::async_runtime::spawn_blocking(|| list_installed(&root()))
         .await
         .map_err(|_| "无法读取已安装的插件。")?
+}
+
+pub fn start_warmup_scheduler(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        while !WARMUP_STOPPED.load(Ordering::Acquire) {
+            poll_warmups(&app).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
+pub fn stop_warmup_scheduler() {
+    WARMUP_STOPPED.store(true, Ordering::Release);
+}
+
+async fn poll_warmups(app: &AppHandle) {
+    let Ok(extensions) = extension_list().await else {
+        return;
+    };
+    let mut jobs = JoinSet::new();
+    for extension in extensions
+        .into_iter()
+        .filter(|item| item.enabled)
+        .map(|item| item.extension)
+    {
+        for platform in extension
+            .platforms
+            .into_iter()
+            .filter(|item| item.acp_warmup)
+        {
+            let extension_id = extension.id.clone();
+            let revision = extension.version.clone();
+            jobs.spawn(async move {
+                let account = extension_call(
+                    extension_id.clone(),
+                    Some(platform.id.clone()),
+                    Action::WarmupDue,
+                )
+                .await
+                .ok()
+                .filter(|row| !row.is_null())?;
+                Some(serde_json::json!({
+                    "extensionId": extension_id,
+                    "platformId": platform.id,
+                    "revision": revision,
+                    "account": account,
+                }))
+            });
+        }
+    }
+    while let Some(result) = jobs.join_next().await {
+        if let Ok(Some(update)) = result {
+            let _ = app.emit("extension:warmup", update);
+        }
+    }
 }
 
 fn list_installed(root: &Path) -> Result<Vec<InstalledExtension>, String> {
@@ -760,6 +832,9 @@ pub async fn extension_call(
                 &item.id == id
                     && match &action {
                         Action::ImportCurrent => item.local_import,
+                        Action::WarmupRun { .. } | Action::WarmupSet { .. } | Action::WarmupDue => {
+                            item.acp_warmup
+                        }
                         Action::Edit { .. }
                         | Action::SetPhone { .. }
                         | Action::SetPinned { .. }

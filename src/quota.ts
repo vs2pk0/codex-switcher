@@ -77,6 +77,15 @@ export function quotaResetCountdown(resetAtMs: number, nowMs: number): string {
   return days ? `${days}d ${hours}h ${minutes}m` : `${hours}h ${minutes}m`;
 }
 
+export function formatQuotaRefreshCountdown(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const fields = hours > 0 ? [hours, minutes, seconds] : [minutes, seconds];
+  return fields.map((value) => String(value).padStart(2, "0")).join(":");
+}
+
 const antigravityQuotaWindows = [
   { label: "Gemini 模型", weekly: "gemini:weekly", short: "gemini:5h" },
   { label: "Claude 和 GPT 模型", weekly: "claude:weekly", short: "claude:5h" },

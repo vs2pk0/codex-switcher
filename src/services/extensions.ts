@@ -7,6 +7,7 @@ export interface ExtensionPlatform {
   loginOptions: string[];
   iconPng?: string;
   localImport?: boolean;
+  acpWarmup?: boolean;
 }
 
 export interface InstalledExtension {
@@ -40,6 +41,8 @@ export const usageAppNames: Record<string, string> = {
 
 export interface PlatformAccount {
   id: string;
+  /** Opaque, stable Cursor user identifier, independent of the local record ID. */
+  cursorUserKey?: string;
   name: string | null;
   email: string | null;
   plan: string | null;
@@ -48,15 +51,35 @@ export interface PlatformAccount {
   phone?: string;
   pinned?: boolean;
   current?: boolean;
+  /** Unix timestamp in milliseconds. Older workers may omit it. */
+  createdAt?: number | null;
   /** Unix timestamp in milliseconds. */
   updatedAt: number | null;
   quotaError: boolean;
+  quotaIssue?: "unauthorized" | "reauthorize" | "network" | "forbidden" | "rate_limited";
   quotaSummaryStale?: boolean;
+  warmup?: PlatformWarmupState;
   quotas: PlatformQuota[];
+}
+
+export interface PlatformWarmupState {
+  automatic: boolean;
+  changedAt: number;
+  nextAt?: number;
+  lastAt?: number;
+  result?: "success" | "quota_pending" | "unavailable" | "authorization" | "failed" | "interrupted" | "cancelled";
+}
+
+export interface PlatformWarmupUpdate {
+  extensionId: string;
+  platformId: string;
+  revision: string;
+  account: PlatformAccount;
 }
 
 export interface PlatformQuota {
   id?: string;
+  windowMinutes?: number;
   label: string;
   used: number | null;
   limit: number | null;
@@ -84,6 +107,8 @@ type AccountAction =
   | { operation: "import_current" }
   | { operation: "import"; json: string }
   | { operation: "refresh" | "remove" | "switch" | "export" | "read_json"; account_id: string }
+  | { operation: "warmup_run"; account_id: string }
+  | { operation: "warmup_set"; account_id: string; automatic: boolean }
   | { operation: "edit"; account_id: string; nickname: string; tags: string[] }
   | { operation: "save_json"; account_id: string; json: string; revision: string }
   | { operation: "set_phone"; account_id: string; phone: string }

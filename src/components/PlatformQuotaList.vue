@@ -48,7 +48,7 @@ function quotaDetail(quota: PlatformQuota): string | undefined {
       <AccountQuotaMetric
         v-for="(quota, index) in metrics"
         :key="index"
-        :label="t(quota.label)"
+        :label="quota.label === 'Auto' ? quota.label : t(quota.label)"
         :calendar="/[天周月]|day|week|month/i.test(quota.label)"
         :detail="quotaDetail(quota)"
         :countdown="quota.resetAt === null ? undefined : quotaResetCountdown(quota.resetAt, statusClockMs)"
