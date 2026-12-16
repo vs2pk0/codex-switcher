@@ -310,6 +310,9 @@ const en: Record<string, string> = {
   "管理 OAuth 与 API Key 登录态，并写回本机 Codex 配置":
     "Manage OAuth and API Key sessions, then write them back to the local Codex config",
   "账号总览": "Accounts",
+  "ACP 会话": "ACP chats",
+  "显示 ACP 会话菜单": "Show ACP chats in navigation",
+  "隐藏菜单后，已开启的会话服务仍会运行。": "Hiding the menu keeps an active chat service running.",
   "会话管理": "Sessions",
   "使用统计": "Usage",
   "API 服务": "API Service",
@@ -1741,6 +1744,9 @@ const ru: Record<string, string> = {
   "管理 OAuth 与 API Key 登录态，并写回本机 Codex 配置":
     "Управляйте сессиями OAuth и API Key и записывайте их в локальную конфигурацию Codex",
   "账号总览": "Аккаунты",
+  "ACP 会话": "Чаты ACP",
+  "显示 ACP 会话菜单": "Показывать чаты ACP в меню",
+  "隐藏菜单后，已开启的会话服务仍会运行。": "Если скрыть меню, запущенная служба чатов продолжит работать.",
   "会话管理": "Сессии",
   "使用统计": "Статистика",
   "API 服务": "API-сервис",
@@ -3785,6 +3791,9 @@ const dictionary: Record<Exclude<AppLanguage, "zh-CN" | "zh-TW">, Record<string,
 let reverseDictionary: Map<string, string> | null = null;
 
 const simplifiedToTraditional: Record<string, string> = {
+  "ACP 会话": "ACP 對話",
+  "显示 ACP 会话菜单": "顯示 ACP 對話選單",
+  "隐藏菜单后，已开启的会话服务仍会运行。": "隱藏選單後，已啟動的對話服務仍會繼續執行。",
   "插件管理": "外掛管理",
   "管理插件": "管理外掛",
   "添加插件": "新增外掛",

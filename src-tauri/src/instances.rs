@@ -256,6 +256,41 @@ pub(crate) fn default_profile_root(id: &str) -> PathBuf {
     crate::switcher_data_dir().join("instances").join(id)
 }
 
+/// A headless instance needs only an isolated Codex home, never an Electron
+/// launch, desktop restart, or changes to any user-managed desktop instance.
+pub(crate) fn acp_instance(root: &Path, key: &str) -> Result<CodexInstanceLocation, String> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的 ACP 账号编号".into());
+    }
+    let dir = root.join("instances").join(key);
+    let home = dir.join("codex");
+    let canonical =
+        |path: &Path| fs::canonicalize(path).map_err(|_| "ACP 实例目录不可用".to_string());
+    if canonical(&home)? != canonical(root)?.join("instances").join(key).join("codex")
+        || root.is_symlink()
+        || home.join("auth.json").is_symlink()
+        || home.join("config.toml").is_symlink()
+    {
+        return Err("ACP 实例目录不能重定向".into());
+    }
+    let isolated = canonical(&dir)?;
+    for instance in std::iter::once(default_instance()).chain(read_stored_instances()?) {
+        for path in [&instance.codex_home, &instance.electron_data] {
+            if paths_overlap(
+                &isolated,
+                &normalize_stored_path(Path::new(path), "实例目录")?,
+            ) {
+                return Err("ACP 目录与桌面实例重叠".into());
+            }
+        }
+    }
+    Ok(CodexInstanceLocation {
+        id: format!("acp-{key}"),
+        name: "ACP 会话".into(),
+        codex_home: home,
+    })
+}
+
 fn normalize_input(input: SaveCodexInstanceInput) -> Result<StoredCodexInstance, String> {
     let id = input
         .id

@@ -7,6 +7,7 @@ import type { ActiveView } from "../types/ui";
 defineProps<{
   activeView: ActiveView;
   sidebarEnabled: boolean;
+  acpMenuEnabled: boolean;
   managedInstancesSupported: boolean;
   hasPlatformExtensions: boolean;
   pluginManagementEnabled: boolean;
@@ -65,6 +66,16 @@ const sidebarCollapsed = ref(true);
         >
           <icon-common />
           <span class="sidebar-label">{{ t("其他平台") }}</span>
+        </button>
+      </a-tooltip>
+      <a-tooltip v-if="acpMenuEnabled" :content="t('ACP 会话')" position="right" :disabled="!sidebarCollapsed">
+        <button
+          type="button"
+          :class="{ active: activeView === 'acp' }"
+          @click="$emit('switch-view', 'acp')"
+        >
+          <icon-message />
+          <span class="sidebar-label">{{ t("ACP 会话") }}</span>
         </button>
       </a-tooltip>
       <a-tooltip :content="t('会话管理')" position="right" :disabled="!sidebarCollapsed">
@@ -243,6 +254,10 @@ const sidebarCollapsed = ref(true);
       >
         <template #icon><icon-common /></template>
         {{ t("其他平台") }}
+      </a-button>
+      <a-button v-if="acpMenuEnabled" :type="activeView === 'acp' ? 'primary' : 'text'" @click="$emit('switch-view', 'acp')">
+        <template #icon><icon-message /></template>
+        {{ t("ACP 会话") }}
       </a-button>
       <a-button :type="activeView === 'sessions' ? 'primary' : 'text'" @click="$emit('switch-view', 'sessions')">
         <template #icon><icon-folder /></template>

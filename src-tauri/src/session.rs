@@ -8484,7 +8484,7 @@ fn same_existing_directory(left: &str, right: &str) -> bool {
     }
 }
 
-fn codex_cli_path() -> PathBuf {
+pub(crate) fn codex_cli_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         for path in [

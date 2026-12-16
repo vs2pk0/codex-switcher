@@ -1,11 +1,13 @@
 {
   "name": "codex-switcher",
   "private": true,
-  "version": "0.1.53",
+  "version": "0.1.54",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "dev": "npm run build:acp && vite",
+    "build": "vue-tsc --noEmit && vite build && npm run build:acp",
+    "build:acp": "vite build --config vite.acp.config.ts",
+    "test:acp": "npm run build:acp && npm exec --prefix opencodex-engine -- bun test ./tests-acp/",
     "opencodex:prepare": "npm ci --prefix opencodex-engine --omit=dev --no-audit --no-fund",
     "opencodex:test": "npm exec --prefix opencodex-engine -- bun test ./opencodex-engine/manager-engine-update.test.ts ./opencodex-engine/manager-switcher-import.test.ts ./opencodex-engine/manager-service-status.test.ts ./opencodex-engine/manager-instance-integration.test.ts ./opencodex-engine/manager-data-transfer.test.ts",
     "test": "node --test --experimental-strip-types \"tests/**/*.test.ts\"",
@@ -24,6 +26,7 @@
     "vue": "^3.5.0"
   },
   "devDependencies": {
+    "@agentclientprotocol/codex-acp": "2.15.0",
     "@tauri-apps/cli": "^2",
     "@vitejs/plugin-vue": "^6.0.0",
     "typescript": "~5.8.3",

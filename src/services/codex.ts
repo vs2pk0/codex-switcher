@@ -37,6 +37,7 @@ export interface CodexSwitcherSettings {
   pageSize: number;
   accountViewMode: "card" | "compact" | "table";
   sidebarEnabled: boolean;
+  acpMenuEnabled: boolean;
   pluginManagementUnlocked: boolean;
   pluginManagementEnabled: boolean;
   showQuotaCountdowns: boolean;

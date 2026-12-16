@@ -93,6 +93,26 @@ Then open Codex Switcher again. This command only removes the quarantine attribu
 3. Select an account and switch to it. Codex Switcher updates the local Codex authentication and configuration files.
 4. Use **Sessions**, **Usage**, or **API Service** for session recovery, statistics, and CLIProxyAPI management.
 
+### ACP chat
+
+The menu is hidden by default. Enable **Show ACP chats in navigation** under **Settings → Appearance**. Hiding the menu leaves a running service active.
+
+Open **ACP chats** in the sidebar or top navigation and start the local service. It requires an installed Codex CLI. Port `0` picks a free port on `127.0.0.1`. Use **Open in browser** to access the same conversations on this computer. Stopping the service cancels active work and invalidates the link.
+
+Choose visible, authorized OAuth accounts in the desktop account picker. Each uses its own isolated ACP instance and `CODEX_HOME`. You can keep the primary desktop login unchanged without starting another desktop window or signing in again. The browser can use only the accounts you select in the desktop app. The picker follows the home page's pinned accounts and sort order. Search by nickname, email, tag, or plan. Select all and clear apply only to the search results.
+
+At startup, the app checks the next account's isolated background instance and loads its models. The Codex instances page shows the status and process ID. If the instance exits, refresh the model menu to reconnect. These checks do not send a message or advance the rotation.
+
+Open the account menu in the upper right to choose a strategy. Selected accounts keep the home page order, pins, tags and plan badges. Search by display name, tag or plan. The current marker refers to the home page account. The next marker shows which account will handle the next message.
+
+Round robin uses the next available account in the order shown on the home page for each message. It is the default. You can also pin one account, prioritize the highest remaining percentage across the tightest quota windows, or use the earliest known subscription expiry. Automatic selection skips unchecked or unavailable accounts, expired subscriptions, and unknown or depleted quotas. Failed turns are never automatically resent. Changing accounts carries over up to 24 recent messages of completed conversation text (24,000 characters total). Reattach files as needed.
+
+Use the model selector next to Send to list models for the next account. The choice is saved per conversation. If that account cannot use the selected model, the message stays local until you pick another model or return to the default and send again.
+
+ImageGen needs an eligible account and model. [Codex 0.178.0-alpha.5 disables its built-in image tool for Free accounts](https://github.com/openai/codex/blob/rust-v0.178.0-alpha.5/codex-rs/core/src/tools/spec_plan.rs#L1016-L1050). If the next account is known to be Free, the composer warns you and keeps your draft and attachments. Turn off ImageGen or manually select an eligible account. The app will not switch accounts or retry a request to generate an image.
+
+Attach up to six PNG, JPEG, WebP or UTF-8 text files (12 MB total, 256 KB of text). Sending a turn shares its content with Codex and can consume quota. Instances, conversations, attachments and activity logs live under `~/.codex_switcher/acp-chat`, outside regular backup and restore. Unchecking an account preserves local data. Deleting a chat removes its local messages, attachments and related logs, and requests archival of its native Codex threads for selected accounts that remain available.
+
 ### Multiple Codex desktop instances on macOS
 
 Open **Codex Instances**, create an instance, and optionally choose its Codex home, Electron data directory, workspace, and official app bundle. Empty data paths are generated under `~/.codex_switcher/instances`. The launcher verifies that the installed official app supports isolated desktop data before starting it. Permanently deleting a managed instance first stops it, then removes its Codex home, Electron data, managed profile, session trash, configuration backups, and manually-created session backups that can be attributed to that instance. Workspaces, the official app, the system-default instance, and other instances are protected. Directory-boundary checks reject shared or overlapping data paths before deletion.
@@ -150,6 +170,7 @@ npm run tauri -- dev
 
 ```bash
 npm run typecheck
+npm run test:acp
 npm run build
 npm run tauri -- build
 ```

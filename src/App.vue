@@ -209,7 +209,7 @@ import {
   type ScheduledReset,
 } from "./services/reset";
 import type { CodexAccount, CodexResetCredit } from "./types/codex";
-import type { ActiveView, SessionGroup } from "./types/ui";
+import type { AcpInstanceStatus, ActiveView, OAuthAccountOption, SessionGroup } from "./types/ui";
 import {
   getCodexInstanceCapabilities,
   instanceDisplayName,
@@ -218,6 +218,7 @@ import {
   type CodexInstance,
 } from "./services/instances";
 
+const AcpPanel = defineAsyncComponent(() => import("./components/AcpPanel.vue"));
 const ApiServicePanel = defineAsyncComponent(() => import("./components/ApiServicePanel.vue"));
 const UsagePanel = defineAsyncComponent(() => import("./components/UsagePanel.vue"));
 const PlatformAccountsPanel = defineAsyncComponent(() => import("./components/PlatformAccountsPanel.vue"));
@@ -239,6 +240,8 @@ const appUpdateDownloading = ref(false);
 const appUpdateCancelling = ref(false);
 const appUpdateOpening = ref(false);
 const usagePanelMounted = ref(false);
+const acpPanelMounted = ref(false);
+const acpInstance = ref<AcpInstanceStatus | null>(null);
 const platformAccountsPanelMounted = ref(false);
 const extensions = ref<InstalledExtension[]>([]);
 const platformExtensions = computed(() => extensions.value.filter((extension) => extension.enabled !== false && extension.platforms.length));
@@ -366,6 +369,7 @@ const settings = reactive<CodexSwitcherSettings>({
   pageSize: 50,
   accountViewMode: "card",
   sidebarEnabled: true,
+  acpMenuEnabled: false,
   pluginManagementUnlocked: false,
   pluginManagementEnabled: false,
   showQuotaCountdowns: true,
@@ -650,7 +654,7 @@ function sortAccountsForDisplay(source: CodexAccount[]): CodexAccount[] {
   });
 }
 const sortedAccounts = computed(() => sortAccountsForDisplay(filteredAccounts.value));
-const apiServiceAccounts = computed(() => sortAccountsForDisplay(accounts.value));
+const orderedAccounts = computed(() => sortAccountsForDisplay(accounts.value));
 const allAccountTags = computed(() => {
   currentLanguage.value;
   return [...new Set(accounts.value.flatMap(accountTags))].sort((a, b) =>
@@ -1045,6 +1049,48 @@ function accountSubscriptionUntil(account: CodexAccount): string | undefined {
   );
 }
 
+function oauthAccountOption(account: CodexAccount): OAuthAccountOption {
+  const quota = account.quota;
+  const free = isFreePlanAccount(account);
+  const quotas: OAuthAccountOption["quotas"] = [];
+  for (const kind of ["hourly", "weekly"] as const) {
+    if (!quota || !hasQuotaWindow(quota, kind)) continue;
+    const percentage = quota[`${kind}_percentage`];
+    if (!Number.isFinite(percentage)) continue;
+    const long = free || kind === "weekly";
+    quotas.push({
+      long, percentage, color: quotaColor(percentage),
+      window: quotaWindowLabel(quota[`${kind}_window_minutes`], long ? "7 天窗口" : "5 小时窗口"),
+      reset: quotaResetLabel(quota[`${kind}_reset_time`]),
+    });
+  }
+  return {
+    id: account.id, label: displayNameForUi(account),
+    email: privacyMasked.value ? maskDisplayText(account.email || account.id) : account.email || account.id,
+    plan: planLabel(account), badgeClass: planClass(account), quotas,
+    warning: !quotas.length ? (privacyMasked.value ? quotaErrorLabel(account) : account.quota_error?.message) : undefined,
+  };
+}
+
+const bindingOptions = computed(() => bindingVisible.value ? oauthAccounts.value.map(oauthAccountOption) : []);
+const acpAccounts = computed(() => orderedAccounts.value.flatMap(account => {
+  if (account.is_hidden || isApiKeyAccount(account) || !account.email?.trim()) return [];
+  const until = parseFlexibleDate(account.subscription_active_until || accountSubscriptionUntil(account))?.getTime();
+  const option = oauthAccountOption(account);
+  const windows = option.quotas.map(row => row.percentage);
+  return [{
+    ...option, tags: privacyMasked.value ? [] : accountTags(account),
+    current: account.id === currentId.value,
+    pinned: settings.pinnedAccountIds?.includes(account.id) ?? false,
+    // The display badge falls back to FREE even for an unknown plan.
+    imageGenBlocked: !!account.plan_type?.trim() && normalizePlanKey(account.plan_type) === "free",
+    warning: quotaErrorLabel(account) || (!windows.length ? "额度未知" : ""),
+    available: account.quota_error?.code !== "token_expired",
+    remaining: windows.length && !account.quota_error ? Math.max(0, Math.min(100, ...windows)) : null,
+    checked: (account.usage_updated_at ?? 0) * 1000, until: until && until > 0 ? until : null,
+  }];
+}));
+
 function accountTokenExpiresAt(account: CodexAccount): string | undefined {
   const source = accountStatusSource(account);
   return (
@@ -1314,9 +1360,10 @@ function quotaWindowLabel(minutes?: number, fallback = "5h"): string {
   return t(`${minutes} 分钟窗口`);
 }
 
+const quotaMinute = computed(() => Math.floor(nowMs.value / 60_000));
 function quotaResetLabel(timestamp?: number): string {
   if (!timestamp) return "";
-  const diff = timestamp - Math.floor(Date.now() / 1000);
+  const diff = timestamp - quotaMinute.value * 60;
   if (diff <= 0) return t("已重置");
   const minutes = Math.floor(diff / 60);
   const days = Math.floor(minutes / 1440);
@@ -2182,6 +2229,7 @@ async function loadSettings(options: { includeStorage?: boolean } = {}): Promise
       pageSize: Math.max(1, Number(nextSettings.pageSize || 50)),
       accountViewMode: normalizeAccountViewMode(nextSettings.accountViewMode),
       sidebarEnabled: nextSettings.sidebarEnabled ?? true,
+      acpMenuEnabled: nextSettings.acpMenuEnabled === true,
       pluginManagementUnlocked: nextSettings.pluginManagementUnlocked ?? false,
       pluginManagementEnabled: !!nextSettings.pluginManagementUnlocked && !!nextSettings.pluginManagementEnabled,
       quotaRefreshMinutes: clampRefreshMinutes(nextSettings.quotaRefreshMinutes),
@@ -4825,9 +4873,12 @@ function handleAddTabChange(key: string | number): void {
 
 function switchView(view: ActiveView): void {
   if (view === "instances" && !managedInstancesSupported.value) return;
+  // A running service remains manageable from Codex Instances when the menu is hidden.
+  if (view === "acp" && !settings.acpMenuEnabled && !acpInstance.value) return;
   if (view === "plugins" && !settings.pluginManagementEnabled) return;
   window.scrollTo({ top: 0, left: 0, behavior: "auto" });
   activeView.value = view;
+  if (view === "acp") acpPanelMounted.value = true;
   if (view === "usage") {
     usagePanelMounted.value = true;
   }
@@ -4887,11 +4938,12 @@ async function unlockPluginManagement(): Promise<void> {
   }
 }
 
-async function changePluginManagement(enabled: boolean): Promise<void> {
-  if (savingSettings.value || !settings.pluginManagementUnlocked) return;
-  const previous = settings.pluginManagementEnabled;
-  settings.pluginManagementEnabled = enabled;
-  if (!await saveSettings()) settings.pluginManagementEnabled = previous;
+async function changeMenuVisibility(key: "acpMenuEnabled" | "pluginManagementEnabled", enabled: boolean): Promise<void> {
+  if (settingsLoading.value || savingSettings.value) return;
+  if (key === "pluginManagementEnabled" && !settings.pluginManagementUnlocked) return;
+  const previous = settings[key];
+  settings[key] = enabled;
+  if (!await saveSettings()) settings[key] = previous;
 }
 
 async function refreshOpenCodexAccountIds(): Promise<void> {
@@ -5121,6 +5173,7 @@ onUnmounted(() => {
     <AppHeader
       :active-view="activeView"
       :sidebar-enabled="settings.sidebarEnabled"
+      :acp-menu-enabled="settings.acpMenuEnabled"
       :managed-instances-supported="managedInstancesSupported"
       :has-platform-extensions="platformExtensions.length > 0"
       :plugin-management-enabled="settings.pluginManagementEnabled"
@@ -5285,6 +5338,9 @@ onUnmounted(() => {
       @clear-logs="handleClearResetLogs"
     />
 
+    <AcpPanel v-if="acpPanelMounted" v-show="activeView === 'acp'" :accounts="acpAccounts"
+      @instance="acpInstance = $event" />
+
     <SessionPanel
       v-if="activeView === 'sessions'"
       v-model:session-trash-mode="sessionTrashMode"
@@ -5409,7 +5465,7 @@ onUnmounted(() => {
       v-if="apiServicePanelMounted"
       v-show="activeView === 'apiService'"
       :active="activeView === 'apiService'"
-      :accounts="apiServiceAccounts"
+      :accounts="orderedAccounts"
       :settings="settings"
       :auto-update-event="apiServiceAutoUpdateEvent"
       :instances="codexInstances"
@@ -5425,7 +5481,7 @@ onUnmounted(() => {
       :active="activeView === 'openCodex'"
       :badge-style="settings.badgeStyle"
       :badge-styles="settings.badgeStyles"
-      :account-order="apiServiceAccounts.map(account => account.id)"
+      :account-order="orderedAccounts.map(account => account.id)"
       :instances="codexInstances"
       @accounts-refreshed="refreshOpenCodexAccountIds"
       @instances-refreshed="loadCodexInstances"
@@ -5434,6 +5490,8 @@ onUnmounted(() => {
 
     <CodexInstancesPanel
       v-if="managedInstancesSupported && activeView === 'instances'"
+      :acp-instance="acpInstance"
+      @open-acp="switchView('acp')"
       @instances-updated="handleInstancesUpdated"
     />
 
@@ -5460,7 +5518,8 @@ onUnmounted(() => {
       @delete-backup="handleDeleteBackup"
       @open-push-settings="switchView('pushSettings')"
       @open-reset-records="switchView('resets')"
-      @change-plugin-management="changePluginManagement"
+      @change-acp-menu="changeMenuVisibility('acpMenuEnabled', $event)"
+      @change-plugin-management="changeMenuVisibility('pluginManagementEnabled', $event)"
       @open-plugin-management="switchView('plugins')"
       @select-instance="handleSettingsInstanceChange"
     />
@@ -5478,7 +5537,7 @@ onUnmounted(() => {
 
     <PushSettingsPanel
       v-if="activeView === 'pushSettings'"
-      :accounts="apiServiceAccounts"
+      :accounts="orderedAccounts"
       :display-name="displayNameForUi"
       :plan-label="planLabel"
       :plan-class="planClass"
@@ -5653,18 +5712,11 @@ onUnmounted(() => {
       v-model:visible="bindingVisible"
       :binding-form="bindingForm"
       :saving="savingBinding"
-      :oauth-accounts="oauthAccounts"
+      :oauth-accounts="bindingOptions"
       :title="serviceBindingModalText?.title"
       :description="serviceBindingModalText?.description"
       :unlink-title="serviceBindingModalText?.unlinkTitle"
       :unlink-hint="serviceBindingModalText?.unlinkHint"
-      :display-name="displayNameForUi"
-      :is-free-plan-account="isFreePlanAccount"
-      :quota-color="quotaColor"
-      :quota-window-label="quotaWindowLabel"
-      :quota-reset-label="quotaResetLabel"
-      :plan-label="planLabel"
-      :plan-class="planClass"
       @save="handleBindingSave"
     />
 

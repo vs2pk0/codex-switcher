@@ -862,7 +862,7 @@ impl Backend {
         })
     }
 
-    fn bundled_runtime_path(&self) -> Result<PathBuf, String> {
+    pub(crate) fn bundled_runtime_path(&self) -> Result<PathBuf, String> {
         let runtime = self
             .bundled_engine_dir()?
             .join("node_modules")
@@ -975,7 +975,7 @@ impl Backend {
         Ok(removed)
     }
 
-    fn bundled_engine_dir(&self) -> Result<PathBuf, String> {
+    pub(crate) fn bundled_engine_dir(&self) -> Result<PathBuf, String> {
         if let Ok(resource_dir) = self.app.path().resource_dir() {
             let bundled = resource_dir.join("opencodex-engine");
             if bundled.join("node_modules").is_dir() {

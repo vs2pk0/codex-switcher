@@ -139,10 +139,38 @@ pub fn scope_engine(package: &Path, id: &str, real_home: &Path) -> Result<(), St
         };
     }
     let src = package.join("src");
-    let service = fs::read_to_string(src.join("service.ts")).map_err(|e| e.to_string())?;
-    if !service.contains("com.opencodex.proxy") || !service.contains("opencodex-proxy") {
-        return Err("当前 Engine 服务结构不支持实例隔离，请选择兼容版本".into());
-    }
+    let entry = src.join("service.ts");
+    let service = fs::read_to_string(&entry).map_err(|e| e.to_string())?;
+    let has_ids =
+        |code: &str| code.contains("com.opencodex.proxy") && code.contains("opencodex-proxy");
+    // New engines re-export the service definitions. Validate the whole layout
+    // before writing any files so an unknown layout cannot be marked as scoped.
+    let (state, launchd, systemd) = if has_ids(&service) {
+        (entry.clone(), entry.clone(), entry)
+    } else {
+        let state = src.join("service/state.ts");
+        let launchd = src.join("service/launchd.ts");
+        let systemd = src.join("service/systemd.ts");
+        let supported = [&state, &launchd, &systemd]
+            .iter()
+            .all(|path| path.is_file() && !path.is_symlink())
+            && !src.join("service").is_symlink()
+            && ["state", "launchd", "systemd"]
+                .iter()
+                .all(|name| service.contains(&format!("from \"./service/{name}\"")))
+            && fs::read_to_string(&state).is_ok_and(|code| has_ids(&code))
+            && fs::read_to_string(&launchd).is_ok_and(|code| {
+                code.contains("const envLines = [") && code.contains("plistString(")
+            })
+            && fs::read_to_string(&systemd).is_ok_and(|code| {
+                code.contains("const envLines = [")
+                    && code.contains("systemdEnvironmentAssignment(")
+            });
+        if !supported {
+            return Err("当前 Engine 服务结构不支持实例隔离，请选择兼容版本".into());
+        }
+        (state, launchd, systemd)
+    };
     let real_home =
         serde_json::to_string(&real_home.to_string_lossy()).map_err(|e| e.to_string())?;
     fn walk(path: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -168,7 +196,7 @@ pub fn scope_engine(package: &Path, id: &str, real_home: &Path) -> Result<(), St
             .replace("opencodex-proxy", &format!("opencodex-proxy-{id}"));
         // launchd/systemd need definitions in the actual user's autostart folder.
         // All OpenCodex data still resolves through the isolated process home.
-        if path == src.join("service.ts") {
+        if path == state || path == systemd {
             updated = updated
                 .replace(
                     "join(homedir(), \"Library\", \"LaunchAgents\"",
@@ -178,12 +206,23 @@ pub fn scope_engine(package: &Path, id: &str, real_home: &Path) -> Result<(), St
                     "join(homedir(), \".config\", \"systemd\", \"user\")",
                     &format!("join({real_home}, \".config\", \"systemd\", \"user\")"),
                 );
-            // Persist the scoped fallback home across OS service restarts.
+        }
+        // Each split module has only its own environment formatter.
+        if (path == launchd || path == systemd)
+            && !updated.contains("filter(name => process.env[name]).map(name")
+        {
+            let plist = r#"`    <key>${name}</key><string>${plistString(process.env[name]!, name)}</string>`"#;
+            let unit = "systemdEnvironmentAssignment(name, process.env[name])";
+            let render = if launchd == systemd {
+                format!("process.platform === \"darwin\" ? {plist} : {unit}")
+            } else if path == launchd {
+                plist.to_string()
+            } else {
+                unit.to_string()
+            };
             let anchor = "const envLines = [";
-            let scoped = "const envLines = [\n    ...[\"HOME\", \"USERPROFILE\", \"XDG_CONFIG_HOME\", \"XDG_DATA_HOME\", \"XDG_CACHE_HOME\"].filter(name => process.env[name]).map(name => process.platform === \"darwin\" ? `    <key>${name}</key><string>${plistString(process.env[name]!)}</string>` : systemdEnvironmentAssignment(name, process.env[name])),";
-            if !updated.contains("filter(name => process.env[name]).map(name") {
-                updated = updated.replace(anchor, scoped);
-            }
+            let scoped = format!("{anchor}\n    ...[\"HOME\", \"USERPROFILE\", \"XDG_CONFIG_HOME\", \"XDG_DATA_HOME\", \"XDG_CACHE_HOME\"].filter(name => process.env[name]).map(name => {render}),");
+            updated = updated.replace(anchor, &scoped);
         }
         if path == src.join("service-manager-probe.ts") {
             updated = updated.replace(
@@ -245,6 +284,50 @@ mod tests {
             fs::read_to_string(copied.join("src/service.ts")).unwrap(),
             "com.opencodex.proxy opencodex-proxy"
         );
+    }
+
+    #[test]
+    fn split_service_modules_are_validated_and_scoped_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let package = root.join("engine");
+        let modules = package.join("src/service");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(
+            package.join("src/service.ts"),
+            r#"export * from "./service/state";
+               export * from "./service/launchd";
+               export * from "./service/systemd";"#,
+        )
+        .unwrap();
+        let state = modules.join("state.ts");
+        let launchd = modules.join("launchd.ts");
+        let systemd = modules.join("systemd.ts");
+        let ids = r#"const LABEL = "com.opencodex.proxy", TASK = "opencodex-proxy";"#;
+        fs::write(&state, ids).unwrap();
+        fs::write(&launchd, "const envLines = [plistString(value)];").unwrap();
+        assert!(scope_engine(&package, "test", &root).is_err());
+        assert!(!package.join(".switcher-instance").exists());
+        assert_eq!(fs::read_to_string(&state).unwrap(), ids);
+
+        fs::write(
+            &systemd,
+            "const envLines = [systemdEnvironmentAssignment(name, value)];",
+        )
+        .unwrap();
+        scope_engine(&package, "test", &root).unwrap();
+        rebind_engine(&package, "other", &root).unwrap();
+        let scoped = fs::read_to_string(state).unwrap();
+        assert!(scoped.contains("com.opencodex.proxy.other"));
+        assert!(scoped.contains("opencodex-proxy-other"));
+        assert!(!scoped.contains("test"));
+        let plist = fs::read_to_string(launchd).unwrap();
+        let unit = fs::read_to_string(systemd).unwrap();
+        for module in [&plist, &unit] {
+            assert_eq!(module.matches("XDG_CONFIG_HOME").count(), 1);
+        }
+        assert!(!plist.contains("systemdEnvironmentAssignment"));
+        assert!(!unit.contains("plistString"));
     }
 
     #[test]

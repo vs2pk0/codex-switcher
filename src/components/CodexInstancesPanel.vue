@@ -14,8 +14,13 @@ import {
 } from "../services/instances";
 import { openPathInFileManager } from "../services/session";
 import { formatTranslatedText, t } from "../i18n";
+import type { AcpInstanceStatus } from "../types/ui";
 
-const emit = defineEmits<{ (event: "instances-updated", instances: CodexInstance[]): void }>();
+defineProps<{ acpInstance: AcpInstanceStatus | null }>();
+const emit = defineEmits<{
+  (event: "instances-updated", instances: CodexInstance[]): void;
+  (event: "open-acp"): void;
+}>();
 const instances = ref<CodexInstance[]>([]);
 const loading = ref(false);
 const workingId = ref("");
@@ -231,6 +236,27 @@ onMounted(refresh);
             <a-button v-if="!instance.isDefault" status="danger" :loading="workingId === instance.id" :disabled="Boolean(workingId)" @click="confirmDelete(instance)"><template #icon><icon-delete /></template></a-button>
           </footer>
         </article>
+        <article v-if="acpInstance" class="instance-card acp-instance" :class="acpInstance.state">
+          <header>
+            <span class="instance-status" />
+            <div class="instance-card-heading">
+              <h3>ACP 会话实例</h3>
+              <p v-if="acpInstance.state === 'ready'">运行中 · ACP PID {{ acpInstance.pid }}</p>
+              <p v-else-if="acpInstance.state === 'checking'">正在检查独立实例和会话账号</p>
+              <p v-else-if="acpInstance.state === 'failed'">连接失败，请在 ACP 会话中重试</p>
+              <p v-else>待启动 · 选择可用账号后重新连接</p>
+            </div>
+            <div class="instance-card-tags"><a-tag color="blue">后台实例</a-tag></div>
+          </header>
+          <dl>
+            <div><dt>Codex Home</dt><dd>每个会话账号使用独立目录</dd></div>
+            <div><dt>运行方式</dt><dd>后台运行，无需打开桌面窗口</dd></div>
+            <div><dt>管理方式</dt><dd>随 ACP 会话服务启动和关闭</dd></div>
+          </dl>
+          <footer>
+            <a-button @click="emit('open-acp')"><template #icon><icon-message /></template>管理 ACP 会话</a-button>
+          </footer>
+        </article>
       </div>
     </a-spin>
 
@@ -254,7 +280,10 @@ onMounted(refresh);
 .instances-hero-actions { display: flex; gap: 10px; }
 .instance-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); align-items: stretch; gap: 16px; }
 .instance-card { display: grid; grid-template-rows: auto 1fr auto; overflow: hidden; min-width: 0; border: 1px solid #dbe5f2; border-radius: 16px; background: rgba(255,255,255,.88); box-shadow: 0 12px 32px rgba(37, 59, 93, .06); }
-.instance-card.running { border-color: rgba(34,197,94,.46); }
+.instance-card.running, .acp-instance.ready { border-color: rgba(34,197,94,.46); }
+.acp-instance.ready .instance-status { background: #22c55e; box-shadow: 0 0 0 5px rgba(34,197,94,.12); }
+.acp-instance.checking .instance-status { background: #f59e0b; }
+.acp-instance.failed .instance-status { background: #ef4444; }
 .instance-card > header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; min-height: 76px; gap: 12px; box-sizing: border-box; padding: 16px 20px; border-bottom: 1px solid #e8eef6; }
 .instance-card-heading { min-width: 0; }.instance-card h3 { overflow: hidden; margin: 0; font-size: 17px; text-overflow: ellipsis; white-space: nowrap; }.instance-card header p { margin: 4px 0 0; color: #75849a; font-size: 12px; }
 .instance-card-tags { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 6px; white-space: nowrap; }

@@ -1,4 +1,5 @@
 mod account;
+mod acp;
 mod extensions;
 mod api_model_catalog;
 mod api_model_settings;
@@ -142,6 +143,8 @@ struct CodexSwitcherSettings {
     #[serde(default = "default_sidebar_enabled")]
     sidebar_enabled: bool,
     #[serde(default)]
+    acp_menu_enabled: bool,
+    #[serde(default)]
     plugin_management_unlocked: bool,
     #[serde(default)]
     plugin_management_enabled: bool,
@@ -185,6 +188,7 @@ impl Default for CodexSwitcherSettings {
             page_size: default_page_size(),
             account_view_mode: default_account_view_mode(),
             sidebar_enabled: default_sidebar_enabled(),
+            acp_menu_enabled: false,
             plugin_management_unlocked: false,
             plugin_management_enabled: false,
             show_quota_countdowns: default_show_quota_countdowns(),
@@ -4004,6 +4008,7 @@ fn default_backup_excluded_paths(root: &Path) -> Vec<PathBuf> {
         root.join("backup"),
         root.join("session"),
         root.join("instances"),
+        root.join(acp::DATA_DIR),
         root.join("data").join("codex-instances.json"),
         root.join("config-backups"),
         root.join("visibility-backups"),
@@ -4545,6 +4550,12 @@ fn backup_data_entry_restore_target(name: &str) -> Option<PathBuf> {
     }
     normalized
         .strip_prefix("data/")
+        .filter(|relative| {
+            !relative
+                .split('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(acp::DATA_DIR))
+        })
         .map(|relative| switcher_data_dir().join(relative))
 }
 
@@ -5394,6 +5405,21 @@ mod tests {
         assert!(config.contains("model_reasoning_effort = \"high\""));
         assert!(config.contains("model_provider = \"openai\""));
         assert!(!codex.path().join("state_5.sqlite").exists());
+    }
+
+    #[test]
+    fn acp_menu_is_opt_in_for_new_and_existing_settings() {
+        let mut value = serde_json::to_value(super::CodexSwitcherSettings::default()).unwrap();
+        assert_eq!(
+            value.as_object_mut().unwrap().remove("acpMenuEnabled"),
+            Some(json!(false))
+        );
+        let mut settings: super::CodexSwitcherSettings = serde_json::from_value(value).unwrap();
+        assert!(!settings.acp_menu_enabled);
+        settings.acp_menu_enabled = true;
+        let saved = serde_json::to_value(settings.normalized()).unwrap();
+        let loaded: super::CodexSwitcherSettings = serde_json::from_value(saved).unwrap();
+        assert!(loaded.acp_menu_enabled);
     }
 
     #[test]
@@ -6759,6 +6785,8 @@ mod tests {
             "codex/sessions/../../evil.jsonl",
             "codex/session-trash//evil.jsonl",
             "data/../config.toml",
+            "data/acp-chat/chats.sqlite",
+            "data/ACP-CHAT/profiles/example/config.toml",
             "backup.json",
         ] {
             assert_eq!(backup_entry_restore_target(name), None);
@@ -6770,6 +6798,8 @@ mod tests {
         let root = tempdir().expect("backup root");
         let archive_dir = tempdir().expect("archive root");
         std::fs::create_dir_all(root.path().join("data")).expect("data dir");
+        std::fs::create_dir_all(root.path().join("acp-chat")).expect("ACP dir");
+        std::fs::write(root.path().join("acp-chat/chats.sqlite"), b"chat").expect("write ACP data");
         std::fs::create_dir_all(root.path().join("instances/custom/codex-home/sessions"))
             .expect("instance sessions");
         std::fs::create_dir_all(root.path().join("config-backups/custom"))
@@ -6822,6 +6852,7 @@ mod tests {
             .iter()
             .any(|name| name.contains("codex-instances.json")));
         assert!(!names.iter().any(|name| name.contains("config-backups")));
+        assert!(!names.iter().any(|name| name.contains("acp-chat")));
     }
 
     #[test]
@@ -7083,6 +7114,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(api_service::ApiServiceProcessState::default())
+        .manage(acp::AcpState::default())
         .manage(api_service::ApiServiceDownloadState::default())
         .manage(api_service::ApiServiceOperationState::default())
         .manage(app_update::AppUpdateDownloadState::default())
@@ -7099,6 +7131,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            acp::acp_service,
             extensions::extension_list,
             extensions::extension_import,
             extensions::extension_set_enabled,
@@ -7283,6 +7316,7 @@ pub fn run() {
 }
 
 fn shutdown_background_services(app: &AppHandle) {
+    app.state::<acp::AcpState>().stop();
     let process = app.state::<api_service::ApiServiceProcessState>();
     let download = app.state::<api_service::ApiServiceDownloadState>();
     let operation = app.state::<api_service::ApiServiceOperationState>();

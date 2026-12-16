@@ -38,6 +38,7 @@ const emit = defineEmits<{
   (event: "open-push-settings"): void;
   (event: "open-reset-records"): void;
   (event: "change-plugin-management", enabled: boolean): void;
+  (event: "change-acp-menu", enabled: boolean): void;
   (event: "open-plugin-management"): void;
   (event: "select-instance", instanceId: string): void;
 }>();
@@ -154,7 +155,24 @@ function displayPath(path?: string): string {
         <div class="settings-column">
           <a-card :bordered="false" class="settings-card settings-appearance">
             <div class="section-heading"><div><h2>{{ t("外观") }}</h2><p>{{ t("自定义界面显示与布局。") }}</p></div></div>
-            <div class="preference-row"><div class="preference-copy"><strong>{{ t('语言') }}</strong></div><div class="preference-control"><a-select :aria-label="t('语言')" :model-value="settings.language || 'zh-CN'" popup-container="body" :scrollbar="false" @change="changeLanguage"><a-option v-for="item in languageOptions" :key="item.value" :value="item.value">{{ item.label }}</a-option></a-select></div></div><div class="preference-row"><div class="preference-copy"><strong>{{ t('侧边栏') }}</strong></div><div class="preference-control"><a-switch v-model="settings.sidebarEnabled" :aria-label="t('侧边栏')" :disabled="saving" @change="emit('save')" /></div></div><div class="preference-row"><div class="preference-copy"><strong>{{ t('每行账号数') }}</strong></div><div class="preference-control"><a-radio-group :aria-label="t('每行账号数')" v-model="settings.maxColumns" type="button" @change="emit('save')"><a-radio :value="0">{{ t("自适应") }}</a-radio><a-radio :value="3">3</a-radio><a-radio :value="4">4</a-radio><a-radio :value="5">5</a-radio></a-radio-group></div></div><div class="preference-row"><div class="preference-copy"><strong>{{ t('每页账号数') }}</strong></div><div class="preference-control"><a-input-number :aria-label="t('每页账号数')" v-model="settings.pageSize" :step="10" :min="10" :max="500" mode="button" @change="emit('save')"></a-input-number></div></div>
+            <div class="preference-row"><div class="preference-copy"><strong>{{ t('语言') }}</strong></div><div class="preference-control"><a-select :aria-label="t('语言')" :model-value="settings.language || 'zh-CN'" popup-container="body" :scrollbar="false" @change="changeLanguage"><a-option v-for="item in languageOptions" :key="item.value" :value="item.value">{{ item.label }}</a-option></a-select></div></div>
+            <div class="preference-row"><div class="preference-copy"><strong>{{ t('侧边栏') }}</strong></div><div class="preference-control"><a-switch v-model="settings.sidebarEnabled" :aria-label="t('侧边栏')" :disabled="saving" @change="emit('save')" /></div></div>
+            <div class="preference-row">
+              <div class="preference-copy">
+                <strong>{{ t("显示 ACP 会话菜单") }}</strong>
+                <p>{{ t("隐藏菜单后，已开启的会话服务仍会运行。") }}</p>
+              </div>
+              <div class="preference-control">
+                <a-switch
+                  :model-value="settings.acpMenuEnabled"
+                  :aria-label="t('显示 ACP 会话菜单')"
+                  :disabled="loading || saving"
+                  @change="emit('change-acp-menu', !!$event)"
+                />
+              </div>
+            </div>
+            <div class="preference-row"><div class="preference-copy"><strong>{{ t('每行账号数') }}</strong></div><div class="preference-control"><a-radio-group :aria-label="t('每行账号数')" v-model="settings.maxColumns" type="button" @change="emit('save')"><a-radio :value="0">{{ t("自适应") }}</a-radio><a-radio :value="3">3</a-radio><a-radio :value="4">4</a-radio><a-radio :value="5">5</a-radio></a-radio-group></div></div>
+            <div class="preference-row"><div class="preference-copy"><strong>{{ t('每页账号数') }}</strong></div><div class="preference-control"><a-input-number :aria-label="t('每页账号数')" v-model="settings.pageSize" :step="10" :min="10" :max="500" mode="button" @change="emit('save')"></a-input-number></div></div>
           </a-card>
           <a-card :bordered="false" class="settings-card settings-data">
             <div class="section-heading"><div><h2>{{ t("本地数据") }}</h2><p>{{ t("路径仅用于显示，点击文件夹按钮打开原始位置。") }}</p></div></div>
