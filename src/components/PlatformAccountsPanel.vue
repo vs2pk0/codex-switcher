@@ -461,7 +461,8 @@ async function readCurrent(targets: Choice[]): Promise<void> {
         mergeRows(target, rows, true);
         if (target.id === "cursor") {
           for (const account of rows) {
-            if (account.quotaError || !account.quotas.length) cursorRefreshes.push({ target, account });
+            // A new desktop login can come with cached quota from the previous session.
+            cursorRefreshes.push({ target, account });
           }
         }
         count += rows.length;
@@ -1445,7 +1446,7 @@ function badgeClass(plan: string): string {
                 <icon-right />
               </button>
               <div
-                v-if="quotaStatusText"
+                v-if="quotaStatusText && !(target.id === 'cursor' && refreshing.has(key) && account.quotaError)"
                 class="platform-quota-status"
                 :class="{
                   'quota-error': account.quotaError,

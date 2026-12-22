@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import grokBuildIcon from "../assets/grok-build.png?inline";
 
 export interface ExtensionPlatform {
   id: string;
@@ -41,7 +42,7 @@ export const usageAppNames: Record<string, string> = {
 
 export interface PlatformAccount {
   id: string;
-  /** Opaque, stable Cursor user identifier, independent of the local record ID. */
+  /** Stable Grok Build user key. The wire name is shared with older plugins. */
   cursorUserKey?: string;
   name: string | null;
   email: string | null;
@@ -180,17 +181,35 @@ export interface UsageSyncResult {
   sources?: { app: string; deferred: number; failed: number; missingParent?: number }[];
 }
 
-export function listExtensions(): Promise<InstalledExtension[]> {
-  return invoke("extension_list");
-}
-
-export interface ExtensionImportResult {
+export interface ExtensionReport {
   installed: InstalledExtension[];
   failed: { file: string; error: string }[];
 }
 
-export function importExtensions(paths?: string[]): Promise<ExtensionImportResult> {
-  return invoke("extension_import", { paths });
+// Older signed packages still advertise the previous name and artwork.
+// Update only the display data returned by the host, keeping all storage IDs.
+function applyPlatformBranding(report: ExtensionReport): ExtensionReport {
+  const iconPng = grokBuildIcon.split(",")[1];
+  for (const extension of report.installed) {
+    if (extension.id === "platform-accounts") {
+      const desktop = extension.platforms.find(({ id }) => id === "cursor");
+      if (desktop && desktop.label !== usageAppNames.grokbuild) {
+        desktop.label = usageAppNames.grokbuild;
+        desktop.iconPng = iconPng;
+      }
+    } else if (extension.id === "platform-usage" && /^1\.0\.[0-5]$/.test(extension.version)) {
+      extension.usageIcons = { ...extension.usageIcons, grokbuild: iconPng };
+    }
+  }
+  return report;
+}
+
+export function listExtensions(): Promise<ExtensionReport> {
+  return invoke<ExtensionReport>("extension_list").then(applyPlatformBranding);
+}
+
+export function importExtensions(paths?: string[]): Promise<ExtensionReport> {
+  return invoke<ExtensionReport>("extension_import", { paths }).then(applyPlatformBranding);
 }
 
 export function setExtensionEnabled(extensionId: string, enabled: boolean): Promise<void> {

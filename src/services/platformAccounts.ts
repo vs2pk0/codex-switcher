@@ -30,7 +30,7 @@ export interface PlatformAccountPreferences {
 const preferencesKey = "codex-switcher:platform-accounts-preferences";
 
 function cursorRecordRank(row: PlatformAccount): number {
-  if (row.quotaIssue === "reauthorize" || row.quotaIssue === "unauthorized") return 0;
+  if (row.quotaIssue === "reauthorize") return 0;
   return row.quotaError ? 1 : 2;
 }
 
@@ -85,8 +85,8 @@ export function visibleCursorAccounts(rows: PlatformAccount[]): PlatformAccount[
 
 export function platformQuotaFailure(issue: PlatformAccount["quotaIssue"]): string {
   switch (issue) {
-    case "unauthorized": return "Cursor 授权未通过，请重试";
-    case "reauthorize": return "Cursor 需要重新授权";
+    case "unauthorized": return "Grok Build 额度验证失败，请重试";
+    case "reauthorize": return "Grok Build 需要重新授权";
     case "network": return "网络连接失败，请稍后重试";
     case "forbidden": return "当前账号无权查看额度";
     case "rate_limited": return "请求过于频繁，请稍后重试";

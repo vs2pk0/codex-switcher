@@ -32,6 +32,8 @@ const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 static WARMUP_STOPPED: AtomicBool = AtomicBool::new(false);
+// Stable Ed25519 public key for both platform plugins, independent of host or plugin version.
+const PLATFORM_SIGNING_KEY: &str = "aen5H0hKLubDzs27LHymEfRLLRnvs02W/0lySv1hfE8=";
 const PUBLIC_KEY: [u8; 32] = [
     0x4f, 0x2a, 0x3a, 0x76, 0xa0, 0xb8, 0xb3, 0x17, 0x84, 0x8a, 0xac, 0x78, 0xa7, 0x4b, 0x4d, 0xee,
     0x28, 0xc8, 0xff, 0xcb, 0x52, 0xc2, 0xbc, 0xe6, 0xf6, 0xe9, 0xd8, 0xca, 0xbe, 0xea, 0xec, 0x4f,
@@ -90,15 +92,28 @@ pub struct InstalledExtension {
 }
 
 #[derive(Default, Serialize)]
-pub struct ExtensionImportResult {
+pub struct ExtensionReport {
     installed: Vec<InstalledExtension>,
-    failed: Vec<ExtensionImportFailure>,
+    failed: Vec<ExtensionFailure>,
 }
 
 #[derive(Serialize)]
-struct ExtensionImportFailure {
+struct ExtensionFailure {
     file: String,
     error: String,
+}
+
+impl ExtensionReport {
+    fn record_failure(&mut self, path: &Path, error: String) {
+        self.failed.push(ExtensionFailure {
+            file: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            error,
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -283,12 +298,78 @@ fn io_error(error: io::Error) -> String {
     format!("读写插件失败（{}）。", error.kind())
 }
 
+fn signed_by(key: &str, manifest: &[u8], signature: &[u8]) -> bool {
+    STANDARD.decode(key).is_ok_and(|key| {
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(manifest, signature)
+            .is_ok()
+    })
+}
+
+fn valid_legacy_signature(manifest: &[u8], signature: &[u8]) -> bool {
+    if UnparsedPublicKey::new(&ED25519, PUBLIC_KEY)
+        .verify(manifest, signature)
+        .is_ok()
+    {
+        return true;
+    }
+
+    // The paired macOS 0.1.53 builds pinned these exact signed manifests.
+    // Never accept other manifests from a build key, even for the same id/version.
+    let key = match format!("{:x}", Sha256::digest(manifest)).as_str() {
+        // Accounts 1.0.10 and usage 1.0.5
+        "dfbf84ec359551585f4541c1b7624ea08edb04cd3029b436bf412f69a3c7161c"
+        | "c1ae03d154688dbd179c222ebbd1d5ded2e8358ad3b1b5c9474a3e1602256b41" => {
+            "JKblmN/87lUt0ZOH/+IMfL6jd4xK/r5mYEpBfLgYNGE="
+        }
+        // Accounts 1.0.9
+        "f4dc5441f47100da9143c0d21f28b1d0938aa745ff742738f18ab4c60b7fcd2f" => {
+            "C60YDqB+Fbl2rCZPrQKDD9ay2zHwrBhfPBCSZ1C3cH8="
+        }
+        // Accounts 1.0.8 and usage 1.0.4
+        "c3c41194be875ba65d38ec7b0ad74abf3eb98a33b92b744584a3d57a363d8cc0"
+        | "99cefd9ca13d5956cb61c5ea2ae3fecc9165e2b2cfb5b3bc07371c64c7b60fd6" => {
+            "LajyMs34RiEgUEI4PaV5SEzVJCXbO0evFiOd9tTL8Yg="
+        }
+        _ => return false,
+    };
+    signed_by(key, manifest, signature)
+}
+
+fn signed_manifest(bytes: &[u8], signature: &[u8]) -> Result<Manifest, String> {
+    const INVALID: &str = "插件签名无效，请使用可信来源提供的插件包。";
+    let platform_signed = signed_by(PLATFORM_SIGNING_KEY, bytes, signature);
+    if !platform_signed && !valid_legacy_signature(bytes, signature) {
+        return Err(INVALID.into());
+    }
+    let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| "插件清单无效。")?;
+    if platform_signed
+        && !matches!(
+            manifest.extension.id.as_str(),
+            "platform-accounts" | "platform-usage"
+        )
+    {
+        return Err(INVALID.into());
+    }
+    Ok(manifest)
+}
+
 struct Bundle {
     archive: ZipArchive<File>,
     manifest: Manifest,
 }
 
 impl Bundle {
+    fn read_installed(path: &Path) -> Result<Self, String> {
+        let bundle = Self::read(File::open(path).map_err(io_error)?)?;
+        if path.file_stem().and_then(|value| value.to_str())
+            != Some(bundle.manifest.extension.id.as_str())
+        {
+            return Err("插件标识与安装文件不符。".into());
+        }
+        Ok(bundle)
+    }
+
     fn read(file: File) -> Result<Self, String> {
         if !file.metadata().map_err(io_error)?.is_file()
             || file.metadata().map_err(io_error)?.len() > MAX_ARCHIVE_BYTES
@@ -301,10 +382,7 @@ impl Bundle {
         }
         let manifest = read_entry(&mut archive, "manifest.json", MAX_MANIFEST_BYTES)?;
         let signature = read_entry(&mut archive, "manifest.sig", 64)?;
-        UnparsedPublicKey::new(&ED25519, PUBLIC_KEY)
-            .verify(&manifest, &signature)
-            .map_err(|_| "插件签名无效，请使用可信来源提供的插件包。")?;
-        let manifest: Manifest = serde_json::from_slice(&manifest).map_err(|_| "插件清单无效。")?;
+        let manifest = signed_manifest(&manifest, &signature)?;
         validate_manifest(&manifest)?;
         let mut names = HashSet::new();
         for index in 0..archive.len() {
@@ -437,10 +515,7 @@ impl Drop for Worker {
 }
 
 fn unpack_worker(root: &Path, id: &str) -> Result<(TempDir, PathBuf, Extension), String> {
-    let mut bundle = Bundle::read(File::open(installed_file(root, id)).map_err(io_error)?)?;
-    if bundle.manifest.extension.id != id {
-        return Err("插件标识与安装文件不符。".into());
-    }
+    let mut bundle = Bundle::read_installed(&installed_file(root, id))?;
     let directory = tempfile::Builder::new()
         .prefix("codex-switcher-plugin-")
         .tempdir()
@@ -566,11 +641,11 @@ impl Worker {
 }
 
 #[tauri::command]
-pub async fn extension_list() -> Result<Vec<InstalledExtension>, String> {
+pub async fn extension_list() -> Result<ExtensionReport, String> {
     let _guard = WORKERS.lock().await;
     tauri::async_runtime::spawn_blocking(|| list_installed(&root()))
         .await
-        .map_err(|_| "无法读取已安装的插件。")?
+        .map_err(|_| "无法读取已安装的插件。".into())
 }
 
 pub fn start_warmup_scheduler(app: AppHandle) {
@@ -593,6 +668,7 @@ async fn poll_warmups(app: &AppHandle) {
     };
     let mut jobs = JoinSet::new();
     for extension in extensions
+        .installed
         .into_iter()
         .filter(|item| item.enabled)
         .map(|item| item.extension)
@@ -629,42 +705,52 @@ async fn poll_warmups(app: &AppHandle) {
     }
 }
 
-fn list_installed(root: &Path) -> Result<Vec<InstalledExtension>, String> {
-    let mut list = Vec::new();
+fn list_installed(root: &Path) -> ExtensionReport {
+    let mut report = ExtensionReport::default();
     for enabled in [true, false] {
-        let entries = match fs::read_dir(extension_dir(root, enabled)) {
+        let directory = extension_dir(root, enabled);
+        let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error(error)),
+            Err(error) => {
+                report.record_failure(&directory, io_error(error));
+                continue;
+            }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    report.record_failure(&directory, io_error(error));
+                    continue;
+                }
+            };
             if path.extension().and_then(|value| value.to_str()) != Some("csplugin") {
                 continue;
             }
-            if let Ok(bundle) = File::open(&path).map_err(io_error).and_then(Bundle::read) {
-                let extension = bundle.manifest.extension;
-                if path.file_stem().and_then(|value| value.to_str()) == Some(extension.id.as_str())
-                {
-                    list.push(InstalledExtension { extension, enabled });
-                }
+            match Bundle::read_installed(&path) {
+                Ok(bundle) => report.installed.push(InstalledExtension {
+                    extension: bundle.manifest.extension,
+                    enabled,
+                }),
+                Err(error) => report.record_failure(&path, error),
             }
         }
     }
-    list.sort_by(|left, right| {
+    report.installed.sort_by(|left, right| {
         left.extension
             .name
             .cmp(&right.extension.name)
             .then(left.extension.id.cmp(&right.extension.id))
     });
-    Ok(list)
+    report
 }
 
 #[tauri::command]
 pub async fn extension_import(
     app: tauri::AppHandle,
     paths: Option<Vec<PathBuf>>,
-) -> Result<ExtensionImportResult, String> {
+) -> Result<ExtensionReport, String> {
     let paths = match paths {
         Some(paths) => paths.into_iter().map(FilePath::Path).collect(),
         None => tauri::async_runtime::spawn_blocking(move || {
@@ -677,11 +763,11 @@ pub async fn extension_import(
         .await
         .map_err(|_| "无法选择插件包。")?,
     };
-    let mut result = ExtensionImportResult::default();
+    let mut result = ExtensionReport::default();
     let mut seen = HashSet::new();
     for path in paths {
         let Ok(path) = path.into_path() else {
-            result.failed.push(ExtensionImportFailure {
+            result.failed.push(ExtensionFailure {
                 file: "插件包".into(),
                 error: "请选择本地插件包。".into(),
             });
@@ -690,14 +776,9 @@ pub async fn extension_import(
         if !seen.insert(path.clone()) {
             continue;
         }
-        let file = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        match install_extension(path).await {
+        match install_extension(path.clone()).await {
             Ok(extension) => result.installed.push(extension),
-            Err(error) => result.failed.push(ExtensionImportFailure { file, error }),
+            Err(error) => result.record_failure(&path, error),
         }
     }
     Ok(result)
@@ -854,13 +935,85 @@ pub async fn extension_call(
     if extension_id == "platform-usage" {
         if let Action::Usage { query } = &mut action {
             if query["operation"] == "dashboard" {
-                let pricing = tauri::async_runtime::spawn_blocking(crate::usage::list_model_pricing)
-                    .await
-                    .map_err(|_| "无法加载模型定价。")??;
-                query["modelPricing"] = serde_json::to_value(pricing)
-                    .map_err(|_| "无法读取模型定价。")?;
+                let pricing =
+                    tauri::async_runtime::spawn_blocking(crate::usage::list_model_pricing)
+                        .await
+                        .map_err(|_| "无法加载模型定价。")??;
+                query["modelPricing"] =
+                    serde_json::to_value(pricing).map_err(|_| "无法读取模型定价。")?;
             }
         }
     }
     worker.request(platform.as_deref(), action).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_signatures_survive_updates_and_stay_scoped_to_the_two_plugins() {
+        // These signed fixtures have no executable targets. CI only needs public data.
+        for (id, version, signature) in [
+            ("platform-accounts", "0.0.0-test.1", "fsUjKCbaGZELpT9ihjOsUoRNxeDLwf7j08RMkef9o9OQon5hwF6JwyJrKZG0eHo91TrPdjk/ovqzH/8yapW8Cg=="),
+            ("platform-accounts", "0.0.0-test.2", "mI4qjfXLQjCJ0h271yHoewt9azysNSfRJNtpkk3BfW0c3uFt+dq91Hx6pHRXIX/sotPF3oJydLGJnMPXHvw/CA=="),
+            ("platform-usage", "0.0.0-test.1", "bC7+NO5vaeK/3O1AmNOD4exDnt+4lrB5WcJi6ToMq5Cei8NZ8ue4ZG1u20Nt2kzUxqPCkYn5GOg3Kfdmv900Bg=="),
+            ("unrelated", "0.0.0-test.1", "1Uz0hffMA5VKTqaYpKkfhP7arAR05knPPLtSbNdF8X8QW82nmzfaMmwpGLsiHD+ogNL49jEu5MFHn/cltNGNCw=="),
+        ] {
+            let mut bytes = format!(
+                r#"{{"protocol":1,"id":"{id}","name":"Test","version":"{version}","targets":{{}}}}"#
+            );
+            let signature = STANDARD.decode(signature).unwrap();
+            assert!(signed_by(PLATFORM_SIGNING_KEY, bytes.as_bytes(), &signature));
+            assert_eq!(signed_manifest(bytes.as_bytes(), &signature).is_ok(), id != "unrelated");
+            bytes.push(' ');
+            assert!(signed_manifest(bytes.as_bytes(), &signature).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_directories_are_empty_but_unreadable_plugins_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = list_installed(root.path());
+        assert!(empty.installed.is_empty() && empty.failed.is_empty());
+
+        let disabled = extension_dir(root.path(), false);
+        fs::create_dir(&disabled).unwrap();
+        fs::write(disabled.join("unrelated.tmp"), b"ignore").unwrap();
+        let broken = disabled.join("broken.csplugin");
+        fs::write(&broken, b"invalid zip").unwrap();
+        fs::write(extension_dir(root.path(), true), b"not a directory").unwrap();
+
+        let result = list_installed(root.path());
+        assert!(result.installed.is_empty());
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(result.failed[0].file, "installed");
+        assert_eq!(result.failed[1].file, "broken.csplugin");
+        assert_eq!(result.failed[1].error, "无法读取插件包。");
+        assert_eq!(fs::read(broken).unwrap(), b"invalid zip");
+    }
+
+    #[test]
+    fn matching_a_paired_plugin_name_and_version_does_not_authorize_a_new_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(extension_dir(root.path(), true)).unwrap();
+        let path = installed_file(root.path(), "platform-usage");
+        let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::FileOptions::default();
+        archive.start_file("manifest.json", options).unwrap();
+        archive
+            .write_all(br#"{"id":"platform-usage","version":"1.0.5","usage":true}"#)
+            .unwrap();
+        archive.start_file("manifest.sig", options).unwrap();
+        archive.write_all(&[0; 64]).unwrap();
+        archive.finish().unwrap();
+
+        let report = list_installed(root.path());
+        assert!(report.installed.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].file, "platform-usage.csplugin");
+        assert!(report.failed[0].error.contains("签名"));
+        assert!(unpack_worker(root.path(), "platform-usage").is_err());
+        assert!(path.is_file());
+    }
 }

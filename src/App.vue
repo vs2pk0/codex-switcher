@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { startModelsDevAutoSync } from "./services/modelsDev";
 import { currentTimeZone, formatAppDateTime, formatWallTime, setTimeZone, trackSystemTimeZone } from "./timeZone";
-import { listExtensions, type InstalledExtension } from "./services/extensions";
+import { listExtensions, type ExtensionReport } from "./services/extensions";
 import { defaultApiModelSettings, normalizeApiModelSettings, validateApiModelSettings } from "./services/apiModelSettings";
 import {
   computed,
@@ -243,9 +243,10 @@ const usagePanelMounted = ref(false);
 const acpPanelMounted = ref(false);
 const acpInstance = ref<AcpInstanceStatus | null>(null);
 const platformAccountsPanelMounted = ref(false);
-const extensions = ref<InstalledExtension[]>([]);
-const platformExtensions = computed(() => extensions.value.filter((extension) => extension.enabled !== false && extension.platforms.length));
-const usageExtensions = computed(() => extensions.value.filter((extension) => extension.enabled !== false && extension.usage));
+const extensionReport = ref<ExtensionReport>({ installed: [], failed: [] });
+const loadingExtensions = ref(false);
+const platformExtensions = computed(() => extensionReport.value.installed.filter((extension) => extension.enabled !== false && extension.platforms.length));
+const usageExtensions = computed(() => extensionReport.value.installed.filter((extension) => extension.enabled !== false && extension.usage));
 const usageTab = ref("");
 const apiServicePanelMounted = ref(false);
 const openCodexPanelMounted = ref(false);
@@ -5016,11 +5017,20 @@ function registerAppListener(
     .catch(() => undefined);
 }
 
+async function reloadExtensions(): Promise<void> {
+  if (loadingExtensions.value) return;
+  loadingExtensions.value = true;
+  try {
+    extensionReport.value = await listExtensions();
+  } catch (error) {
+    extensionReport.value.failed = [{ file: "", error: String(error) }];
+  } finally {
+    loadingExtensions.value = false;
+  }
+}
+
 onMounted(() => {
-  void listExtensions().then((installed) => {
-    const known = new Set(extensions.value.map(({ id }) => id));
-    extensions.value = [...installed.filter(({ id }) => !known.has(id)), ...extensions.value];
-  }).catch((error) => console.error("读取已安装的插件失败", error));
+  void reloadExtensions();
   stopModelsDevAutoSync = startModelsDevAutoSync();
   stopTrackingSystemTimeZone = trackSystemTimeZone();
   void takeAppUpdateInstallError().then((message) => {
@@ -5524,7 +5534,13 @@ onUnmounted(() => {
       @select-instance="handleSettingsInstanceChange"
     />
 
-    <PluginManagerPanel v-if="activeView === 'plugins' && settings.pluginManagementEnabled" v-model="extensions" />
+    <PluginManagerPanel
+      v-if="activeView === 'plugins' && settings.pluginManagementEnabled"
+      v-model="extensionReport.installed"
+      :load-failures="extensionReport.failed"
+      :loading="loadingExtensions"
+      @reload="reloadExtensions"
+    />
 
     <InstancePickerModal
       v-model:visible="accountInstancePickerVisible"

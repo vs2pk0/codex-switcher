@@ -24,15 +24,15 @@ function quota(fields: Partial<PlatformQuota>): PlatformQuota {
 }
 
 test("额度刷新区分可重试的失败、需要重新授权和旧插件的通用错误", () => {
-  assert.equal(platformQuotaFailure("unauthorized"), "Cursor 授权未通过，请重试");
-  assert.equal(platformQuotaFailure("reauthorize"), "Cursor 需要重新授权");
+  assert.equal(platformQuotaFailure("unauthorized"), "Grok Build 额度验证失败，请重试");
+  assert.equal(platformQuotaFailure("reauthorize"), "Grok Build 需要重新授权");
   assert.equal(platformQuotaFailure("network"), "网络连接失败，请稍后重试");
   assert.equal(platformQuotaFailure("forbidden"), "当前账号无权查看额度");
   assert.equal(platformQuotaFailure("rate_limited"), "请求过于频繁，请稍后重试");
   assert.equal(platformQuotaFailure(undefined), "未能刷新额度");
 });
 
-test("Cursor 重新授权保留可用记录、当前标记和备注，不改原记录", () => {
+test("Grok Build 重新授权保留可用记录、当前标记和备注，不改原记录", () => {
   const stale = account("old", {
     cursorUserKey: "same", current: true, quotaError: true, quotaIssue: "reauthorize",
     pinned: true, nickname: "工作", tags: ["开发"], updatedAt: 100,
@@ -57,7 +57,17 @@ test("Cursor 重新授权保留可用记录、当前标记和备注，不改原�
   assert.equal(visibleCursorAccounts([stale, { ...valid, pinned: false }])[0].pinned, false);
 });
 
-test("Cursor 旧插件只折叠同邮箱且明确过期的副本，身份冲突或多账号时分开", () => {
+test("Grok Build 仅额度验证失败的登录优先于已失效副本", () => {
+  const retry = account("retry", { cursorUserKey: "same", quotaIssue: "unauthorized", quotaError: true, updatedAt: 10 });
+  const expired = account("expired", { cursorUserKey: "same", quotaIssue: "reauthorize", quotaError: true, updatedAt: 20 });
+  const healthy = account("healthy", { cursorUserKey: "same", updatedAt: 5 });
+  for (const rows of [[retry, expired], [expired, retry]]) {
+    assert.deepEqual(visibleCursorAccounts(rows).map(({ id }) => id), ["retry"]);
+    assert.deepEqual(visibleCursorAccounts([...rows, healthy]).map(({ id }) => id), ["healthy"]);
+  }
+});
+
+test("Grok Build 旧插件只折叠同邮箱且明确过期的副本，身份冲突或多账号时分开", () => {
   const email = "name@example.test";
   const stale = account("old", { email: " Name@EXAMPLE.test ", quotaIssue: "reauthorize", quotaError: true, current: true });
   const active = account("new", { email, quotas: [quota({ remainingPercent: 64 })] });

@@ -9,13 +9,15 @@ import {
   importExtensions,
   setExtensionEnabled,
   uninstallExtension,
-  type ExtensionImportResult,
+  type ExtensionReport,
   type InstalledExtension,
 } from "../services/extensions";
 
+const props = defineProps<{ loadFailures: ExtensionReport["failed"]; loading: boolean }>();
+const emit = defineEmits<{ reload: [] }>();
 const extensions = defineModel<InstalledExtension[]>({ required: true });
 const pending = ref("");
-const failures = ref<ExtensionImportResult["failed"]>([]);
+const failures = ref<ExtensionReport["failed"]>([]);
 const addVisible = ref(false);
 const dropArea = ref<HTMLElement | null>(null);
 const dragOver = ref(false);
@@ -68,7 +70,7 @@ watch(addVisible, async (visible, _, onCleanup) => {
 });
 
 async function add(paths?: string[]): Promise<void> {
-  if (pending.value) return;
+  if (pending.value || props.loading) return;
   dragOver.value = false;
   pending.value = "import";
   try {
@@ -80,6 +82,7 @@ async function add(paths?: string[]): Promise<void> {
       extensions.value = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
       Message.success(t("插件已安装"));
       if (!result.failed.length) addVisible.value = false;
+      if (props.loadFailures.length) emit("reload");
     }
   } catch (error) {
     Message.error(t(String(error)));
@@ -129,11 +132,29 @@ function remove(extension: InstalledExtension): void {
   <section class="usage-panel plugin-manager">
     <header class="usage-head">
       <h2>{{ t("插件管理") }}</h2>
-      <a-button type="primary" :disabled="!!pending" @click="openAddDialog">
-        <template #icon><icon-plus /></template>
-        {{ t("添加插件") }}
-      </a-button>
+      <a-space>
+        <a-button :disabled="!!pending" :loading="loading" @click="emit('reload')">
+          <template #icon><icon-refresh /></template>
+          {{ t("重新扫描") }}
+        </a-button>
+        <a-button type="primary" :disabled="!!pending || loading" @click="openAddDialog">
+          <template #icon><icon-plus /></template>
+          {{ t("添加插件") }}
+        </a-button>
+      </a-space>
     </header>
+    <a-alert
+      v-if="loadFailures.length"
+      type="warning"
+      class="plugin-errors"
+      :title="t('插件加载失败，请检查下方原因后重新扫描。')"
+    >
+      <ul>
+        <li v-for="({ file, error }, index) in loadFailures" :key="index">
+          <strong v-if="file">{{ file }} · </strong>{{ t(error) }}
+        </li>
+      </ul>
+    </a-alert>
     <div v-for="extension in extensions" :key="extension.id" class="plugin-manager-row">
       <span class="plugin-manager-icon" aria-hidden="true"><icon-apps v-if="extension.usage" /><icon-common v-else /></span>
       <div class="plugin-manager-name">
@@ -143,17 +164,17 @@ function remove(extension: InstalledExtension): void {
       <div class="plugin-manager-actions">
         <a-switch
           :model-value="extension.enabled !== false"
-          :disabled="!!pending"
+          :disabled="!!pending || loading"
           :aria-label="`${t('启用插件')} · ${t(extension.name)}`"
           @change="toggle(extension, !!$event)"
         />
-        <a-button type="text" status="danger" :disabled="!!pending" @click="remove(extension)">
+        <a-button type="text" status="danger" :disabled="!!pending || loading" @click="remove(extension)">
           <template #icon><icon-delete /></template>
           {{ t("卸载插件") }}
         </a-button>
       </div>
     </div>
-    <a-empty v-if="!extensions.length" :description="t('暂无已安装插件')" />
+    <a-empty v-if="!loading && !loadFailures.length && !extensions.length" :description="t('暂无已安装插件')" />
 
     <a-modal
       :visible="addVisible"
@@ -181,7 +202,7 @@ function remove(extension: InstalledExtension): void {
           {{ t("选择插件文件") }}
         </a-button>
       </div>
-      <a-alert v-if="failures.length" type="error" class="plugin-import-errors" :title="t('无法导入插件')">
+      <a-alert v-if="failures.length" type="error" class="plugin-errors" :title="t('无法导入插件')">
         <ul>
           <li v-for="({ file, error }, index) in failures" :key="index"><strong>{{ file }}</strong> · {{ t(error) }}</li>
         </ul>
@@ -246,8 +267,8 @@ function remove(extension: InstalledExtension): void {
 }
 .plugin-drop-area strong { color: var(--text-main); font-size: 16px; }
 .plugin-drop-area p { margin: 4px 0 0; color: var(--text-soft); font-size: 13px; }
-.plugin-import-errors { margin-top: 12px; }
-.plugin-import-errors ul {
+.plugin-errors { margin-top: 12px; }
+.plugin-errors ul {
   max-height: 180px;
   margin: 4px 0;
   padding-inline-start: 18px;

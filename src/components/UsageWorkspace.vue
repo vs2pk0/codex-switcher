@@ -37,7 +37,7 @@ const draggedApp = ref("");
 const hoveredApp = ref("");
 const accountPlatformByApp: Record<string, string> = {
   claude: "claude",
-  grokbuild: "grok",
+  grokbuild: "cursor",
   mcode: "minimax_code",
   agy: "antigravity",
   copilot: "github_copilot",
