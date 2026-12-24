@@ -256,3 +256,19 @@ test("API 服务绑定停服提示支持全部界面语言", () => {
   currentLanguage.value = "zh-TW";
   assert.match(t(message), /綁定期間服務會短暫停止並自動重新啟動/);
 });
+
+test("插件隐藏账号相关文案支持全部界面语言", () => {
+  for (const language of ["en", "ru", "zh-TW"] as const) {
+    currentLanguage.value = language;
+    for (const text of [
+      "已隐藏",
+      "隐藏账号",
+      "在默认列表中隐藏此账号",
+      "开启后不会在默认列表显示，可在筛选类别中选择「已隐藏」查看。",
+      "当前账号均已隐藏，可在筛选类别中选择「已隐藏」查看",
+      "查看已隐藏账号",
+    ]) {
+      assert.notEqual(t(text), text, `${language}: ${text}`);
+    }
+  }
+});

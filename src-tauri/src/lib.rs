@@ -42,13 +42,13 @@ use session::{
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, TcpListener};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::process::Command;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,7 +68,11 @@ struct CodexOAuthCallbackEvent {
 }
 
 static OAUTH_CALLBACK_LISTENER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static OAUTH_ACTIVE_LISTENER: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
 const OAUTH_BROWSER_START_PREFIX: &str = "/auth/start/";
+const MAX_OAUTH_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_OAUTH_HEADER_BYTES: usize = 64 * 1024;
+const OAUTH_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1148,23 +1152,35 @@ fn export_codex_accounts(
 
 #[tauri::command]
 fn codex_oauth_login_start(app_handle: AppHandle) -> Result<CodexOAuthLoginStartResponse, String> {
-    let response = oauth::start_oauth_login()?;
+    let mut response = oauth::start_oauth_login()?;
     if let Err(error) = start_oauth_callback_listener(app_handle, response.clone()) {
-        let _ = oauth::cancel_oauth_login(Some(&response.login_id));
-        return Err(error);
+        response.listener_warning = Some(format!(
+            "{error}。仍可打开授权页完成登录，并将浏览器地址栏里的完整 localhost 回调地址粘贴到下方手动完成。"
+        ));
     }
     Ok(response)
 }
 
 #[tauri::command]
-fn codex_oauth_open_browser(login_id: String) -> Result<(), String> {
-    if !oauth::is_login_active(&login_id) {
+fn codex_oauth_open_browser(app_handle: AppHandle, login_id: String) -> Result<(), String> {
+    let Some(auth_url) = oauth::auth_url_for_login(&login_id) else {
         return Err("OAuth 授权流程不存在或已过期".to_string());
+    };
+    // Ensure a live local callback listener exists for this login before opening the browser.
+    if !is_oauth_listener_active_for(&login_id) {
+        let _ = start_oauth_callback_listener(
+            app_handle,
+            CodexOAuthLoginStartResponse {
+                login_id: login_id.clone(),
+                auth_url: auth_url.clone(),
+                listener_warning: None,
+            },
+        );
     }
-    external_url::open(&format!(
-        "http://localhost:{}{OAUTH_BROWSER_START_PREFIX}{login_id}",
-        oauth::CALLBACK_PORT
-    ))
+    // Open the upstream authorize URL directly instead of bouncing through localhost first.
+    // A localhost start hop breaks when the local port is excluded (e.g. Hyper-V) or when a
+    // browser cancels a speculative Happy-Eyeballs socket before login completes.
+    external_url::open(&auth_url)
 }
 
 #[tauri::command]
@@ -1184,7 +1200,18 @@ async fn codex_oauth_login_completed(login_id: String) -> Result<CodexAccount, S
 
 #[tauri::command]
 fn codex_oauth_login_cancel(login_id: Option<String>) -> Result<(), String> {
-    oauth::cancel_oauth_login(login_id.as_deref())
+    let should_stop_listener = match login_id.as_deref() {
+        None => true,
+        Some(target) => is_oauth_listener_active_for(target),
+    };
+    oauth::cancel_oauth_login(login_id.as_deref())?;
+    if should_stop_listener {
+        OAUTH_CALLBACK_LISTENER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = oauth_active_listener().lock() {
+            *guard = None;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1217,43 +1244,298 @@ fn open_path_in_file_manager(path: String) -> Result<(), String> {
     open_path_with_system(&target)
 }
 
+fn oauth_active_listener() -> &'static Mutex<Option<(u64, String)>> {
+    OAUTH_ACTIVE_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+fn is_oauth_listener_active_for(login_id: &str) -> bool {
+    let current_gen = OAUTH_CALLBACK_LISTENER_GENERATION.load(Ordering::SeqCst);
+    oauth_active_listener()
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(generation, id)| *generation == current_gen && id == login_id)
+        })
+        .unwrap_or(false)
+}
+
+struct OAuthListenerActiveGuard {
+    generation: u64,
+}
+
+impl Drop for OAuthListenerActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = oauth_active_listener().lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|(generation, _)| *generation == self.generation)
+            {
+                *guard = None;
+            }
+        }
+    }
+}
+
+struct OAuthCallbackSession {
+    login_id: String,
+    auth_url: String,
+    result_path: String,
+    result_deadline: Option<Instant>,
+    accepted_callback: Option<[u8; 32]>,
+}
+
+struct ActiveConnectionPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnectionPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
+    // Windows Winsock transient accept errors (WSAECONNABORTED, WSAECONNRESET, WSAENOBUFS)
+    // happen regularly when Chromium Happy-Eyeballs cancels the losing IPv4/IPv6 race.
+    matches!(error.raw_os_error(), Some(10053 | 10054 | 10055))
+}
+
+fn read_oauth_request_line(stream: &mut TcpStream) -> Option<String> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let mut total_bytes = 0usize;
+    loop {
+        match reader.read_line(&mut request_line) {
+            Ok(0) => return None,
+            Ok(n) => {
+                total_bytes += n;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let trimmed = request_line.trim_end_matches(['\r', '\n']).to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Consume the remaining HTTP headers (up to MAX_OAUTH_HEADER_BYTES) so closing the socket
+    // sends a clean TCP FIN instead of RST. Even if large localhost cookies exceed the budget,
+    // still honor the parsed request line so OAuth callback succeeds.
+    let mut header_line = String::new();
+    while total_bytes < MAX_OAUTH_HEADER_BYTES {
+        header_line.clear();
+        match reader.read_line(&mut header_line) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes += n;
+                if header_line == "\r\n" || header_line == "\n" {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    Some(trimmed)
+}
+
+fn handle_oauth_callback_connection(
+    mut stream: TcpStream,
+    generation: u64,
+    session: Arc<Mutex<OAuthCallbackSession>>,
+    app_handle: AppHandle,
+    _permit: ActiveConnectionPermit,
+) {
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(OAUTH_SOCKET_IO_TIMEOUT)).is_err()
+        || stream
+            .set_write_timeout(Some(OAUTH_SOCKET_IO_TIMEOUT))
+            .is_err()
+    {
+        return;
+    }
+    let Some(request_line) = read_oauth_request_line(&mut stream) else {
+        return;
+    };
+    if OAUTH_CALLBACK_LISTENER_GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let (action, login_id, auth_url, result_path) = {
+        let Ok(mut guard) = session.lock() else {
+            return;
+        };
+        let login_id = guard.login_id.clone();
+        let auth_url = guard.auth_url.clone();
+        let result_path = guard.result_path.clone();
+        let action = oauth_browser_action(
+            &request_line,
+            &login_id,
+            &result_path,
+            &mut guard.accepted_callback,
+        );
+        if matches!(action, OAuthBrowserAction::Redirect { first: true }) {
+            guard.result_deadline = Some(Instant::now() + Duration::from_secs(45));
+        }
+        (action, login_id, auth_url, result_path)
+    };
+
+    match action {
+        OAuthBrowserAction::StartRedirect => {
+            let _ = write_oauth_response(&mut stream, "303 See Other", Some(&auth_url), "");
+        }
+        OAuthBrowserAction::Redirect { first } => {
+            let _ = write_oauth_response(&mut stream, "303 See Other", Some(&result_path), "");
+            if first {
+                let _ = app_handle.emit(
+                    "codex-oauth-callback-received",
+                    CodexOAuthCallbackEvent {
+                        login_id,
+                        ok: true,
+                        message: "已收到 OAuth 回调，正在保存账号".to_string(),
+                    },
+                );
+                focus_oauth_window(&app_handle);
+            }
+        }
+        OAuthBrowserAction::InvalidCallback(error) => {
+            let _ = write_oauth_response(
+                &mut stream,
+                "400 Bad Request",
+                None,
+                &oauth_callback_html(false),
+            );
+            let _ = app_handle.emit(
+                "codex-oauth-callback-received",
+                CodexOAuthCallbackEvent {
+                    login_id,
+                    ok: false,
+                    message: error,
+                },
+            );
+        }
+        OAuthBrowserAction::ResultPage => {
+            let _ = write_oauth_response(&mut stream, "200 OK", None, &oauth_callback_html(true));
+        }
+        OAuthBrowserAction::ReturnToApp => {
+            let status = if focus_oauth_window(&app_handle) {
+                "204 No Content"
+            } else {
+                "503 Service Unavailable"
+            };
+            let _ = write_oauth_response(&mut stream, status, None, "");
+        }
+        OAuthBrowserAction::Favicon => {
+            let _ = write_oauth_response(&mut stream, "204 No Content", None, "");
+        }
+        OAuthBrowserAction::NotFound => {
+            let _ = write_oauth_response(&mut stream, "404 Not Found", None, "");
+        }
+    }
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 fn start_oauth_callback_listener(
     app_handle: AppHandle,
     login: CodexOAuthLoginStartResponse,
 ) -> Result<(), String> {
     // Let a previous browser handoff release the callback port before rebinding.
     let generation = OAUTH_CALLBACK_LISTENER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let listeners = bind_oauth_callback_listeners()?;
+    let mut listeners = bind_oauth_callback_listeners()?;
     for listener in &listeners {
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("OAuth 回调监听配置失败: {error}"))?;
     }
+    if let Ok(mut guard) = oauth_active_listener().lock() {
+        *guard = Some((generation, login.login_id.clone()));
+    }
 
     thread::spawn(move || {
-        let CodexOAuthLoginStartResponse { login_id, auth_url } = login;
+        let _active_guard = OAuthListenerActiveGuard { generation };
+        let login_id = login.login_id.clone();
         let login_deadline = Instant::now() + Duration::from_secs(30 * 60);
-        let result_path = format!("/auth/result/{login_id}");
-        let mut result_deadline = None;
-        let mut accepted_callback = None;
-        while Instant::now() < result_deadline.unwrap_or(login_deadline)
-            && OAUTH_CALLBACK_LISTENER_GENERATION.load(Ordering::SeqCst) == generation
-            && (result_deadline.is_some() || oauth::is_login_active(&login_id))
-        {
-            let accepted = listeners
-                .iter()
-                .find_map(|listener| match listener.accept() {
-                    Ok(connection) => Some(Ok(connection)),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
-                    Err(error) => Some(Err(error)),
-                });
-            let mut stream = match accepted {
-                Some(Ok((stream, _))) => stream,
-                None => {
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
+        let session = Arc::new(Mutex::new(OAuthCallbackSession {
+            login_id: login.login_id,
+            auth_url: login.auth_url,
+            result_path: format!("/auth/result/{login_id}"),
+            result_deadline: None,
+            accepted_callback: None,
+        }));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+
+        loop {
+            let result_deadline = session.lock().ok().and_then(|guard| guard.result_deadline);
+            if Instant::now() >= result_deadline.unwrap_or(login_deadline)
+                || OAUTH_CALLBACK_LISTENER_GENERATION.load(Ordering::SeqCst) != generation
+                || (result_deadline.is_none() && !oauth::is_login_active(&login_id))
+            {
+                break;
+            }
+
+            let mut accepted_any = false;
+            let mut fatal_indices = Vec::new();
+            let mut last_fatal_error = None;
+            for (index, listener) in listeners.iter().enumerate() {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted_any = true;
+                            let current = active_connections.fetch_add(1, Ordering::AcqRel);
+                            if current >= MAX_OAUTH_CONCURRENT_CONNECTIONS {
+                                active_connections.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                break;
+                            }
+                            let permit = ActiveConnectionPermit {
+                                counter: Arc::clone(&active_connections),
+                            };
+                            let session_clone = Arc::clone(&session);
+                            let app_clone = app_handle.clone();
+                            thread::spawn(move || {
+                                handle_oauth_callback_connection(
+                                    stream,
+                                    generation,
+                                    session_clone,
+                                    app_clone,
+                                    permit,
+                                );
+                            });
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if is_transient_accept_error(&error) => {
+                            accepted_any = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            last_fatal_error = Some(error);
+                            fatal_indices.push(index);
+                            break;
+                        }
+                    }
                 }
-                Some(Err(error)) => {
+            }
+            for index in fatal_indices.into_iter().rev() {
+                listeners.remove(index);
+            }
+            if listeners.is_empty() {
+                if let Some(error) = last_fatal_error {
                     let _ = app_handle.emit(
                         "codex-oauth-callback-received",
                         CodexOAuthCallbackEvent {
@@ -1262,96 +1544,11 @@ fn start_oauth_callback_listener(
                             message: format!("OAuth 回调监听失败: {error}"),
                         },
                     );
-                    break;
                 }
-            };
-
-            // Browsers may open a speculative socket without sending a request.
-            let timeout = Some(Duration::from_millis(500));
-            if stream.set_nonblocking(false).is_err()
-                || stream.set_read_timeout(timeout).is_err()
-                || stream.set_write_timeout(timeout).is_err()
-            {
-                continue;
+                break;
             }
-            let mut lines = BufReader::new(&mut stream)
-                .take(16 * 1024)
-                .lines()
-                .map_while(Result::ok);
-            let Some(request_line) = lines.next() else {
-                continue;
-            };
-            if !lines.any(|line| line.is_empty())
-                || OAUTH_CALLBACK_LISTENER_GENERATION.load(Ordering::SeqCst) != generation
-            {
-                continue;
-            }
-
-            match oauth_browser_action(
-                &request_line,
-                &login_id,
-                &result_path,
-                &mut accepted_callback,
-            ) {
-                OAuthBrowserAction::StartRedirect => {
-                    let _ = write_oauth_response(&mut stream, "303 See Other", Some(&auth_url), "");
-                }
-                OAuthBrowserAction::Redirect { first } => {
-                    if first {
-                        result_deadline = Some(Instant::now() + Duration::from_secs(45));
-                    }
-                    let _ =
-                        write_oauth_response(&mut stream, "303 See Other", Some(&result_path), "");
-                    if first {
-                        let _ = app_handle.emit(
-                            "codex-oauth-callback-received",
-                            CodexOAuthCallbackEvent {
-                                login_id: login_id.clone(),
-                                ok: true,
-                                message: "已收到 OAuth 回调，正在保存账号".to_string(),
-                            },
-                        );
-                        focus_oauth_window(&app_handle);
-                    }
-                }
-                OAuthBrowserAction::InvalidCallback(error) => {
-                    let _ = write_oauth_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        None,
-                        &oauth_callback_html(false),
-                    );
-                    let _ = app_handle.emit(
-                        "codex-oauth-callback-received",
-                        CodexOAuthCallbackEvent {
-                            login_id: login_id.clone(),
-                            ok: false,
-                            message: error,
-                        },
-                    );
-                }
-                OAuthBrowserAction::ResultPage => {
-                    let _ = write_oauth_response(
-                        &mut stream,
-                        "200 OK",
-                        None,
-                        &oauth_callback_html(true),
-                    );
-                }
-                OAuthBrowserAction::ReturnToApp => {
-                    let status = if focus_oauth_window(&app_handle) {
-                        "204 No Content"
-                    } else {
-                        "503 Service Unavailable"
-                    };
-                    let _ = write_oauth_response(&mut stream, status, None, "");
-                }
-                OAuthBrowserAction::Favicon => {
-                    let _ = write_oauth_response(&mut stream, "204 No Content", None, "");
-                }
-                OAuthBrowserAction::NotFound => {
-                    let _ = write_oauth_response(&mut stream, "404 Not Found", None, "");
-                }
+            if !accepted_any {
+                thread::sleep(Duration::from_millis(25));
             }
         }
     });
@@ -1606,24 +1803,49 @@ fn oauth_callback_html(success: bool) -> String {
 }
 
 fn bind_oauth_callback_listeners() -> Result<Vec<TcpListener>, String> {
-    let ipv4 = bind_oauth_callback_ipv4_listener()?;
-    let mut listeners = vec![ipv4];
-    if let Ok(ipv6) = bind_ipv6_listener_with_retries(oauth::CALLBACK_PORT, 10) {
-        listeners.push(ipv6);
+    let port = oauth::CALLBACK_PORT;
+    let mut ipv4 = bind_tcp_listener_with_retries(port, 10);
+    let mut ipv6 = bind_ipv6_listener_with_retries(port, 10);
+
+    let ipv4_in_use = ipv4
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse);
+    let ipv6_in_use = ipv6
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse);
+    if ipv4_in_use || ipv6_in_use {
+        let reclaim_result = reclaim_oauth_callback_port();
+        if ipv4_in_use {
+            ipv4 = bind_tcp_listener_with_retries(port, 40);
+        }
+        if ipv6_in_use {
+            ipv6 = bind_ipv6_listener_with_retries(port, 40);
+        }
+        if ipv4.is_err() && ipv6.is_err() {
+            reclaim_result?;
+        }
+    }
+
+    let mut listeners = Vec::with_capacity(2);
+    let mut last_error = None;
+    match ipv4 {
+        Ok(listener) => listeners.push(listener),
+        Err(error) => last_error = Some(error),
+    }
+    match ipv6 {
+        Ok(listener) => listeners.push(listener),
+        Err(error) => {
+            if last_error.is_none() {
+                last_error = Some(error);
+            }
+        }
+    }
+    if listeners.is_empty() {
+        return Err(format_oauth_callback_bind_error(last_error.unwrap_or_else(
+            || io::Error::new(io::ErrorKind::AddrInUse, "端口被占用"),
+        )));
     }
     Ok(listeners)
-}
-
-fn bind_oauth_callback_ipv4_listener() -> Result<TcpListener, String> {
-    match bind_tcp_listener_with_retries(oauth::CALLBACK_PORT, 10) {
-        Ok(listener) => return Ok(listener),
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
-        Err(error) => return Err(format_oauth_callback_bind_error(error)),
-    }
-
-    reclaim_oauth_callback_port()?;
-    bind_tcp_listener_with_retries(oauth::CALLBACK_PORT, 40)
-        .map_err(format_oauth_callback_bind_error)
 }
 
 fn bind_ipv6_listener_with_retries(port: u16, attempts: usize) -> io::Result<TcpListener> {
@@ -1670,25 +1892,29 @@ fn format_oauth_callback_bind_error(error: io::Error) -> String {
 
 fn reclaim_oauth_callback_port() -> Result<(), String> {
     let port = oauth::CALLBACK_PORT;
-    let Some(pid) = api_service::listener_pid_on_port(port)? else {
+    let pids = api_service::listener_pids_on_port(port)?;
+    if pids.is_empty() {
         return Err(format!(
             "OAuth 回调端口 {} 被占用，但无法识别占用进程，请稍后重试",
             port
         ));
-    };
-
-    if pid == std::process::id() {
-        // A previous authorization listener belongs to this app. Its generation has already
-        // been invalidated and the retry loop will wait for that thread to release the port.
-        return Ok(());
     }
 
-    api_service::terminate_pid(pid).map_err(|error| {
-        format!(
-            "OAuth 回调端口 {} 被进程 PID {} 占用，自动清理失败: {}",
-            port, pid, error
-        )
-    })
+    let current_pid = std::process::id();
+    for pid in pids {
+        if pid == current_pid {
+            // A previous authorization listener belongs to this app. Its generation has already
+            // been invalidated and the retry loop will wait for that thread to release the port.
+            continue;
+        }
+        api_service::terminate_pid(pid).map_err(|error| {
+            format!(
+                "OAuth 回调端口 {} 被进程 PID {} 占用，自动清理失败: {}",
+                port, pid, error
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn open_path_with_system(path: &PathBuf) -> Result<(), String> {
@@ -5328,6 +5554,63 @@ mod tests {
         assert!(response.contains("Cache-Control: no-store\r\n"));
         assert!(response.contains("Referrer-Policy: no-referrer\r\n"));
         assert!(response.ends_with("Content-Length: 0\r\n\r\n"));
+    }
+
+    #[test]
+    fn oauth_accept_treats_client_resets_and_aborts_as_transient() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let error = std::io::Error::new(kind, "transient");
+            assert!(super::is_transient_accept_error(&error), "{kind:?}");
+        }
+        assert!(super::is_transient_accept_error(
+            &std::io::Error::from_raw_os_error(10054)
+        ));
+        assert!(super::is_transient_accept_error(
+            &std::io::Error::from_raw_os_error(10053)
+        ));
+        assert!(!super::is_transient_accept_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
+    }
+
+    #[test]
+    fn oauth_request_reader_handles_speculative_eof_and_oversized_cookie_headers() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Speculative socket closed without sending bytes returns None.
+        let speculative = thread::spawn(move || {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            drop(stream);
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        assert_eq!(super::read_oauth_request_line(&mut server_stream), None);
+        speculative.join().unwrap();
+
+        // 2. Oversized localhost cookie headers (> 64KB) still return the valid request line.
+        let oversized = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let big_cookie = "x".repeat(70 * 1024);
+            let request = format!(
+                "GET /auth/callback?code=ok&state=st HTTP/1.1\r\nHost: localhost:1455\r\nCookie: huge={big_cookie}\r\n\r\n"
+            );
+            let _ = stream.write_all(request.as_bytes());
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        assert_eq!(
+            super::read_oauth_request_line(&mut server_stream).as_deref(),
+            Some("GET /auth/callback?code=ok&state=st HTTP/1.1"),
+        );
+        oversized.join().unwrap();
     }
 
     #[test]

@@ -389,6 +389,7 @@ const oauthCallbackInput = ref("");
 const oauthPreparing = ref(false);
 const oauthCompleting = ref(false);
 const oauthError = ref("");
+const oauthListenerWarning = ref("");
 const oauthCallbackReceived = ref(false);
 let oauthUnlisten: UnlistenFn | null = null;
 let appUpdateUnlisten: UnlistenFn | null = null;
@@ -3360,13 +3361,19 @@ async function prepareOAuthLogin(): Promise<void> {
   if (oauthPreparing.value) return;
   oauthPreparing.value = true;
   oauthError.value = "";
+  oauthListenerWarning.value = "";
   try {
     if (oauthLoginId.value) {
       await cancelCodexOAuthLogin(oauthLoginId.value).catch(() => undefined);
     }
     const response = await startCodexOAuthLogin();
+    if (!addModalVisible.value) {
+      await cancelCodexOAuthLogin(response.loginId).catch(() => undefined);
+      return;
+    }
     oauthLoginId.value = response.loginId;
     oauthUrl.value = response.authUrl;
+    oauthListenerWarning.value = response.listenerWarning ?? "";
     oauthCallbackInput.value = "";
     oauthCallbackReceived.value = false;
   } catch (error) {
@@ -3375,6 +3382,18 @@ async function prepareOAuthLogin(): Promise<void> {
     oauthPreparing.value = false;
   }
 }
+
+watch(addModalVisible, (visible) => {
+  if (visible || oauthCompleting.value || !oauthLoginId.value) return;
+  const staleLoginId = oauthLoginId.value;
+  oauthLoginId.value = "";
+  oauthUrl.value = "";
+  oauthCallbackInput.value = "";
+  oauthError.value = "";
+  oauthListenerWarning.value = "";
+  oauthCallbackReceived.value = false;
+  void cancelCodexOAuthLogin(staleLoginId).catch(() => undefined);
+});
 
 async function copyOAuthUrl(): Promise<void> {
   try {
@@ -3393,10 +3412,10 @@ function openOAuthUrl(): void {
 }
 
 async function startOrOpenOAuthUrl(): Promise<void> {
-  if (!oauthUrl.value) {
+  if (!oauthLoginId.value || !oauthUrl.value) {
     await prepareOAuthLogin();
   }
-  if (oauthUrl.value) {
+  if (oauthLoginId.value && oauthUrl.value) {
     openOAuthUrl();
   }
 }
@@ -3574,11 +3593,12 @@ async function completeOAuthLoginFlow(loginId: string): Promise<void> {
   oauthError.value = "";
   try {
     const account = await completeCodexOAuthLogin(loginId);
-    addModalVisible.value = false;
     oauthLoginId.value = "";
     oauthUrl.value = "";
     oauthCallbackInput.value = "";
+    oauthListenerWarning.value = "";
     oauthCallbackReceived.value = false;
+    addModalVisible.value = false;
     await loadAccounts();
     const quotaFailures = await refreshAccountsAfterMutation([account]);
     Message.success(`已添加 ${displayName(account)}`);
@@ -4854,6 +4874,7 @@ async function openReauthorizeModal(account: CodexAccount): Promise<void> {
   addTab.value = "oauth";
   addModalVisible.value = true;
   oauthError.value = "";
+  oauthListenerWarning.value = "";
   oauthCallbackInput.value = "";
   oauthCallbackReceived.value = false;
   if (oauthLoginId.value) {
@@ -5632,6 +5653,7 @@ onUnmounted(() => {
       :oauth-preparing="oauthPreparing"
       :oauth-completing="oauthCompleting"
       :oauth-error="oauthError"
+      :oauth-listener-warning="oauthListenerWarning"
       :oauth-callback-received="oauthCallbackReceived"
       :token-input="tokenInput"
       :importing="importing"

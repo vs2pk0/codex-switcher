@@ -3075,7 +3075,7 @@ fn process_pid(process: &State<'_, ApiServiceProcessState>) -> Result<Option<u32
 }
 
 #[cfg(unix)]
-pub(crate) fn listener_pid_on_port(port: u16) -> Result<Option<u32>, String> {
+pub(crate) fn listener_pids_on_port(port: u16) -> Result<Vec<u32>, String> {
     let output = Command::new("lsof")
         .arg("-nP")
         .arg(format!("-iTCP:{port}"))
@@ -3084,37 +3084,60 @@ pub(crate) fn listener_pid_on_port(port: u16) -> Result<Option<u32>, String> {
         .output();
     let output = match output {
         Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("检查端口监听失败: {}", error)),
     };
     if !output.status.success() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
+    let mut pids = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(pid) = line.strip_prefix('p').and_then(|value| value.parse().ok()) {
-            return Ok(Some(pid));
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
         }
     }
-    Ok(None)
+    Ok(pids)
+}
+
+#[cfg(unix)]
+pub(crate) fn listener_pid_on_port(port: u16) -> Result<Option<u32>, String> {
+    Ok(listener_pids_on_port(port)?.into_iter().next())
 }
 
 #[cfg(windows)]
-pub(crate) fn listener_pid_on_port(port: u16) -> Result<Option<u32>, String> {
+pub(crate) fn listener_pids_on_port(port: u16) -> Result<Vec<u32>, String> {
     let script = format!(
-        "$c = Get-NetTCPConnection -LocalPort {} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($null -ne $c) {{ [Console]::Out.Write($c.OwningProcess) }}",
+        "Get-NetTCPConnection -LocalPort {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique",
         port
     );
     if let Ok(output) = windows_powershell_output(&script, "检查端口监听失败") {
         if output.status.success() {
-            if let Ok(pid) = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse::<u32>()
-            {
-                return Ok(Some(pid));
+            let mut pids = Vec::new();
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    if pid > 0 && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
+            if !pids.is_empty() {
+                return Ok(pids);
             }
         }
     }
-    listener_pid_on_port_with_netstat(port)
+    listener_pids_on_port_with_netstat(port)
+}
+
+#[cfg(windows)]
+pub(crate) fn listener_pid_on_port(port: u16) -> Result<Option<u32>, String> {
+    Ok(listener_pids_on_port(port)?.into_iter().next())
+}
+
+#[cfg(all(not(unix), not(windows)))]
+pub(crate) fn listener_pids_on_port(_port: u16) -> Result<Vec<u32>, String> {
+    Ok(Vec::new())
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -3267,29 +3290,35 @@ fn windows_powershell_output(
 }
 
 #[cfg(windows)]
-fn listener_pid_on_port_with_netstat(port: u16) -> Result<Option<u32>, String> {
-    let mut command = Command::new("netstat");
-    command.args(["-ano", "-p", "TCP"]);
-    hide_command_window(&mut command);
-    let output = command
-        .output()
-        .map_err(|error| format!("检查端口监听失败: {}", error))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        if parts.len() < 5 || !parts[0].eq_ignore_ascii_case("TCP") {
+fn listener_pids_on_port_with_netstat(port: u16) -> Result<Vec<u32>, String> {
+    let mut pids = Vec::new();
+    for proto in ["TCP", "TCPv6"] {
+        let mut command = Command::new("netstat");
+        command.args(["-ano", "-p", proto]);
+        hide_command_window(&mut command);
+        let Ok(output) = command.output() else {
+            continue;
+        };
+        if !output.status.success() {
             continue;
         }
-        if !parts[3].eq_ignore_ascii_case("LISTENING") || !address_matches_port(parts[1], port) {
-            continue;
-        }
-        if let Ok(pid) = parts[4].parse::<u32>() {
-            return Ok(Some(pid));
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let parts = line.split_whitespace().collect::<Vec<_>>();
+            if parts.len() < 5 || !parts[0].eq_ignore_ascii_case("TCP") {
+                continue;
+            }
+            if !parts[3].eq_ignore_ascii_case("LISTENING") || !address_matches_port(parts[1], port)
+            {
+                continue;
+            }
+            if let Ok(pid) = parts[4].parse::<u32>() {
+                if pid > 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(pids)
 }
 
 #[cfg(windows)]

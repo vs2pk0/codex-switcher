@@ -15,6 +15,7 @@ defineProps<{
   oauthPreparing: boolean;
   oauthCompleting: boolean;
   oauthError: string;
+  oauthListenerWarning?: string;
   oauthCallbackReceived: boolean;
   tokenInput: string;
   importing: boolean;
@@ -103,6 +104,9 @@ function handleTabChange(key: string | number): void {
             <div v-if="oauthError" class="oauth-error">{{ oauthError }}</div>
             <div v-else-if="oauthCallbackReceived" class="oauth-success">
               {{ t("回调已收到，正在写入账号；如果保存失败，可以点下方按钮重试。") }}
+            </div>
+            <div v-if="oauthListenerWarning && !oauthCallbackReceived" class="oauth-warning">
+              {{ oauthListenerWarning }}
             </div>
             <div class="oauth-primary-action">
               <a-button

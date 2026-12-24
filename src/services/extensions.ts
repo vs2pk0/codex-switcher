@@ -51,6 +51,7 @@ export interface PlatformAccount {
   nickname?: string;
   phone?: string;
   pinned?: boolean;
+  hidden?: boolean;
   current?: boolean;
   /** Unix timestamp in milliseconds. Older workers may omit it. */
   createdAt?: number | null;
@@ -110,7 +111,7 @@ type AccountAction =
   | { operation: "refresh" | "remove" | "switch" | "export" | "read_json"; account_id: string }
   | { operation: "warmup_run"; account_id: string }
   | { operation: "warmup_set"; account_id: string; automatic: boolean }
-  | { operation: "edit"; account_id: string; nickname: string; tags: string[] }
+  | { operation: "edit"; account_id: string; nickname: string; tags: string[]; hidden?: boolean }
   | { operation: "save_json"; account_id: string; json: string; revision: string }
   | { operation: "set_phone"; account_id: string; phone: string }
   | { operation: "set_pinned"; account_id: string; pinned: boolean }

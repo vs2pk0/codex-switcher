@@ -24,6 +24,8 @@ const TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
 pub struct CodexOAuthLoginStartResponse {
     pub login_id: String,
     pub auth_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +40,7 @@ pub struct OAuthTokenResponse {
 
 #[derive(Debug, Clone)]
 struct OAuthState {
+    auth_url: String,
     state: String,
     code_verifier: String,
     code: Option<String>,
@@ -52,6 +55,7 @@ pub fn start_oauth_login() -> Result<CodexOAuthLoginStartResponse, String> {
     let code_challenge = generate_code_challenge(&code_verifier);
     let auth_url = build_auth_url(&state, &code_challenge)?;
     let state_data = OAuthState {
+        auth_url: auth_url.clone(),
         state,
         code_verifier,
         code: None,
@@ -60,12 +64,30 @@ pub fn start_oauth_login() -> Result<CodexOAuthLoginStartResponse, String> {
         .lock()
         .map_err(|_| "OAuth 状态锁定失败".to_string())?
         .insert(login_id.clone(), state_data);
-    Ok(CodexOAuthLoginStartResponse { login_id, auth_url })
+    Ok(CodexOAuthLoginStartResponse {
+        login_id,
+        auth_url,
+        listener_warning: None,
+    })
 }
 
 pub fn submit_callback_url(login_id: &str, callback_url: &str) -> Result<(), String> {
     let url = parse_callback_url(callback_url)?;
     let query = parse_query_params(url.query().unwrap_or_default());
+    if let Some(error) = query
+        .get("error")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let description = query
+            .get("error_description")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty());
+        return Err(match description {
+            Some(detail) => format!("OAuth 授权失败: {error} ({detail})"),
+            None => format!("OAuth 授权失败: {error}"),
+        });
+    }
     let code = query
         .get("code")
         .cloned()
@@ -184,6 +206,13 @@ pub fn is_login_active(login_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn auth_url_for_login(login_id: &str) -> Option<String> {
+    oauth_state()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(login_id).map(|entry| entry.auth_url.clone()))
+}
+
 pub fn redirect_uri() -> &'static str {
     REDIRECT_URI
 }
@@ -247,7 +276,11 @@ async fn exchange_code_for_tokens(
     code: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokenResponse, String> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(TOKEN_REFRESH_TIMEOUT)
+        .timeout(TOKEN_REFRESH_TIMEOUT)
+        .build()
+        .map_err(|error| format!("创建 OAuth token 请求客户端失败: {error}"))?;
     let response = client
         .post(TOKEN_ENDPOINT)
         .form(&[
@@ -354,11 +387,23 @@ mod tests {
     #[test]
     fn callback_url_requires_matching_state() {
         let response = start_oauth_login().expect("start oauth");
+        assert_eq!(
+            super::auth_url_for_login(&response.login_id).as_deref(),
+            Some(response.auth_url.as_str())
+        );
 
         let error = submit_callback_url(&response.login_id, "code=abc&state=wrong")
             .expect_err("state should fail");
 
         assert!(error.contains("state"));
+
+        let oauth_error = submit_callback_url(
+            &response.login_id,
+            "http://localhost:1455/auth/callback?error=access_denied&error_description=User+cancelled",
+        )
+        .expect_err("oauth error should surface");
+        assert!(oauth_error.contains("access_denied"));
+        assert!(oauth_error.contains("User"));
     }
 
     #[test]

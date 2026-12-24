@@ -14,6 +14,7 @@ export type CodexExportFormat =
 export interface CodexOAuthLoginStartResponse {
   loginId: string;
   authUrl: string;
+  listenerWarning?: string;
 }
 
 export interface CodexResetCreditConsumeResult {

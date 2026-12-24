@@ -24,6 +24,7 @@ export interface PlatformAccountPreferences {
   pageSize: number;
   viewMode: "card" | "list";
   subscriptionDates: Record<string, string>;
+  hiddenAccounts: Record<string, boolean>;
   refreshMinutes: Record<PlatformRefreshScope, number>;
 }
 
@@ -45,7 +46,11 @@ function combineCursorRecords(a: PlatformAccount, b: PlatformAccount): PlatformA
     current: active.current || previous.current,
     // The plugin supplies pinned and phone together whenever a record has its own notes.
     ...(active.pinned === undefined && previous.pinned !== undefined ? {
-      nickname: previous.nickname, tags: previous.tags, phone: previous.phone, pinned: previous.pinned,
+      nickname: previous.nickname,
+      tags: previous.tags,
+      phone: previous.phone,
+      pinned: previous.pinned,
+      hidden: previous.hidden,
     } : {}),
   };
 }
@@ -106,6 +111,24 @@ export function normalizePlatformSubscriptionDate(value: unknown): string | null
   return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value) ? value : null;
 }
 
+export function isPlatformAccountHidden(
+  account: Pick<PlatformAccount, "hidden">,
+  localHidden?: boolean,
+): boolean {
+  if (account.hidden !== undefined) return Boolean(account.hidden);
+  return Boolean(localHidden);
+}
+
+export function matchesPlatformAccountCategory(
+  filter: string,
+  hidden: boolean,
+  rowCategories: readonly string[],
+): boolean {
+  if (filter === "hidden") return hidden;
+  if (hidden) return false;
+  return filter === "all" || rowCategories.includes(filter);
+}
+
 export function readPlatformAccountPreferences(): PlatformAccountPreferences {
   const defaults: PlatformAccountPreferences = {
     sortMode: "created_at",
@@ -113,6 +136,7 @@ export function readPlatformAccountPreferences(): PlatformAccountPreferences {
     pageSize: 50,
     viewMode: "card",
     subscriptionDates: {},
+    hiddenAccounts: {},
     refreshMinutes: { current: 0, list: 0 },
   };
   try {
@@ -126,6 +150,9 @@ export function readPlatformAccountPreferences(): PlatformAccountPreferences {
       viewMode: stored?.viewMode === "list" ? "list" : defaults.viewMode,
       subscriptionDates: Object.fromEntries(
         Object.entries(stored?.subscriptionDates ?? {}).filter(([, date]) => normalizePlatformSubscriptionDate(date)),
+      ),
+      hiddenAccounts: Object.fromEntries(
+        Object.entries(stored?.hiddenAccounts ?? {}).filter(([, flag]) => flag === true),
       ),
       refreshMinutes: {
         current: normalizePlatformRefreshMinutes(stored?.refreshMinutes?.current),

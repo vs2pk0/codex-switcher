@@ -22,6 +22,8 @@ import {
   type PlatformAccountJson,
 } from "../services/platformAccountJson";
 import {
+  isPlatformAccountHidden,
+  matchesPlatformAccountCategory,
   normalizePlatformRefreshMinutes,
   normalizePlatformSubscriptionDate,
   platformPageSizes,
@@ -97,7 +99,7 @@ let unlistenWarmup: UnlistenFn | undefined;
 const quotaDetailsKey = ref<string | null>(null);
 const quotaScroll = ref<HTMLElement | null>(null);
 let quotaTrigger: HTMLElement | null = null;
-const detailsForm = reactive({ nickname: "", tags: [] as string[], phone: "", subscriptionDate: "" });
+const detailsForm = reactive({ nickname: "", tags: [] as string[], phone: "", subscriptionDate: "", hidden: false });
 const detailsTab = ref("form");
 const detailsJson = reactive({ text: "", revision: "", loading: false, error: "" });
 const tagOptions = computed(() => editing.value ? [...new Set(
@@ -122,7 +124,7 @@ const batchImportIssues = ref<string[]>([]);
 const refreshLabels = { current: "当前账号", list: "当前页" } as const;
 const refreshSettingLabels = { current: "当前账号刷新", list: "当前页刷新" } as const;
 const filterLabels: Record<string, string> = {
-  all: "全部", current: "当前账号", error: "异常账号", valid: "有效账号",
+  all: "全部", current: "当前账号", error: "异常账号", valid: "有效账号", hidden: "已隐藏",
 };
 const dialog = ref<"add" | "read" | null>(null);
 const reauthorizing = ref<PlatformAccount | null>(null);
@@ -165,6 +167,10 @@ function accountKey(target: Choice, id: string): string {
 
 function subscriptionDate(target: Choice, account: PlatformAccount): string | null {
   return preferences.subscriptionDates[accountKey(target, account.id)] ?? null;
+}
+
+function isHidden(target: Choice, account: PlatformAccount): boolean {
+  return isPlatformAccountHidden(account, preferences.hiddenAccounts[accountKey(target, account.id)]);
 }
 
 function hasMembership(plan: string | null): boolean {
@@ -222,6 +228,7 @@ const accounts = computed(() => {
         name,
         email: email === name ? "" : email,
         subscriptionDate: subscriptionDate(target, account),
+        hidden: isHidden(target, account),
         summary,
         inlineQuotas: !summary && account.quotas.length && !hasLongQuotaList ? groupQuotas(account.quotas) : null,
         showQuotaDetails: !summary && hasLongQuotaList,
@@ -232,6 +239,8 @@ const accounts = computed(() => {
   return sortPlatformAccountRows(rows, sortMode, sortDirection, currentLanguage.value, now);
 });
 type AccountRow = (typeof accounts.value)[number];
+const visibleAccounts = computed(() => accounts.value.filter((row) => !row.hidden));
+const hiddenAccounts = computed(() => accounts.value.filter((row) => row.hidden));
 const currentRows = computed(() => choices.value.flatMap((target) =>
   platformRows(target).filter((account) => isCurrent(target, account)).map((account) => ({
     target, account, key: accountKey(target, account.id),
@@ -247,8 +256,14 @@ function filterValues({ target, account }: AccountRow): string[] {
 }
 
 const filterOptions = computed(() => {
-  const counts = new Map([["all", accounts.value.length], ["current", 0], ["error", 0], ["valid", 0]]);
-  for (const row of accounts.value) {
+  const counts = new Map([
+    ["all", visibleAccounts.value.length],
+    ["current", 0],
+    ["error", 0],
+    ["valid", 0],
+    ["hidden", hiddenAccounts.value.length],
+  ]);
+  for (const row of visibleAccounts.value) {
     for (const value of filterValues(row)) counts.set(value, (counts.get(value) ?? 0) + 1);
   }
   if (!counts.has(filter.value)) counts.set(filter.value, 0);
@@ -258,7 +273,7 @@ const filterOptions = computed(() => {
         : t(filterLabels[value]);
     return { value, label: `${label} (${count})` };
   });
-  return [...options.slice(0, 4), ...options.slice(4).sort((a, b) =>
+  return [...options.slice(0, 5), ...options.slice(5).sort((a, b) =>
     a.label.localeCompare(b.label, currentLanguage.value),
   )];
 });
@@ -266,7 +281,7 @@ const filterOptions = computed(() => {
 const filtered = computed(() => {
   const query = keyword.value.trim().toLocaleLowerCase();
   return accounts.value.filter((row) => {
-    if (filter.value !== "all" && !filterValues(row).includes(filter.value)) return false;
+    if (!matchesPlatformAccountCategory(filter.value, row.hidden, filterValues(row))) return false;
     const { target, account } = row;
     return !query || target.label.toLocaleLowerCase().includes(query) ||
       [account.nickname, account.name, account.email, account.plan, ...account.tags]
@@ -296,7 +311,7 @@ watch(selectableRows, (rows) => {
     if (!visible.has(key)) selectedKeys.delete(key);
   }
 });
-const abnormalCount = computed(() => accounts.value.filter(({ account }) => account.quotaError).length);
+const abnormalCount = computed(() => visibleAccounts.value.filter(({ account }) => account.quotaError).length);
 const refreshStatus = computed(() => platformRefreshScopes.flatMap((scope) => {
   if (!nextRefreshAt[scope] || !rowsForRefresh(scope).length) return [];
   const countdown = scheduledScopes.value.includes(scope) ? t("正在刷新") :
@@ -609,6 +624,7 @@ function openDetails(target: Choice, account: PlatformAccount, kind: "edit" | "p
   detailsForm.tags = [...account.tags];
   detailsForm.phone = account.phone ?? "";
   detailsForm.subscriptionDate = subscriptionDate(target, account) ?? "";
+  detailsForm.hidden = isHidden(target, account);
   editing.value = { target, account, kind };
 }
 
@@ -666,7 +682,7 @@ async function saveDetails(): Promise<boolean> {
       ? { operation: "set_phone", phone: detailsForm.phone } as const
       : saveJson
         ? { operation: "save_json", json: detailsJson.text, revision: detailsJson.revision } as const
-        : { operation: "edit", nickname: detailsForm.nickname, tags: detailsForm.tags } as const;
+        : { operation: "edit", nickname: detailsForm.nickname, tags: detailsForm.tags, hidden: detailsForm.hidden } as const;
     const updated = await callPlatform<PlatformAccount>(target.extensionId, target.id, {
       ...action, account_id: account.id,
     });
@@ -675,6 +691,13 @@ async function saveDetails(): Promise<boolean> {
       const key = accountKey(target, account.id);
       if (date) preferences.subscriptionDates[key] = date;
       else delete preferences.subscriptionDates[key];
+      if (updated.hidden !== undefined) {
+        delete preferences.hiddenAccounts[key];
+      } else if (detailsForm.hidden) {
+        preferences.hiddenAccounts[key] = true;
+      } else {
+        delete preferences.hiddenAccounts[key];
+      }
     }
   });
   if (saved) closeDetails();
@@ -855,6 +878,7 @@ async function removeAccount(target: Choice, account: PlatformAccount): Promise<
   const key = accountKey(target, account.id);
   selectedKeys.delete(key);
   delete preferences.subscriptionDates[key];
+  delete preferences.hiddenAccounts[key];
   lastRead.value.get(target.key)?.ids.delete(account.id);
 }
 
@@ -1176,7 +1200,7 @@ function badgeClass(plan: string): string {
       <div class="platform-toolbar-row platform-toolbar-actions" role="group" :aria-label="t('操作')">
         <div class="platform-toolbar-status">
           <div class="status-line">
-            <a-tag color="arcoblue">{{ t("全部") }} {{ accounts.length }}</a-tag>
+            <a-tag color="arcoblue">{{ t("全部") }} {{ visibleAccounts.length }}</a-tag>
             <a-tag v-if="abnormalCount" color="red" :title="`${t('异常账号')} ${abnormalCount}`">
               <span class="platform-alert-label">{{ t("异常账号") }}</span>
               <icon-exclamation-circle class="platform-alert-icon" aria-hidden="true" />
@@ -1368,7 +1392,7 @@ function badgeClass(plan: string): string {
           :style="preferences.viewMode === 'card' ? gridLayout.style : undefined"
         >
           <a-card
-            v-for="{ target, account, key, name, email, subscriptionDate, summary, inlineQuotas, showQuotaDetails, quotaStatusText } in pageRows"
+            v-for="{ target, account, key, name, email, subscriptionDate, hidden, summary, inlineQuotas, showQuotaDetails, quotaStatusText } in pageRows"
             :key="key"
             class="account-card platform-account-card"
             :class="{ active: isCurrent(target, account), pinned: account.pinned, 'platform-card-legacy': !target.accountActions }"
@@ -1398,6 +1422,7 @@ function badgeClass(plan: string): string {
                     <a-tooltip v-if="isCurrent(target, account)" :content="t('最近读取或切换的账号')">
                       <span class="current-account-pill identity-current-pill">{{ t("当前") }}</span>
                     </a-tooltip>
+                    <span v-if="hidden" class="platform-hidden-pill">{{ t("已隐藏") }}</span>
                     <a-tooltip v-if="account.tags.length" :content="account.tags.map(display).join(' / ')">
                       <span class="account-tag-list">
                         <span v-for="(tag, index) in account.tags.slice(0, 2)" :key="index" class="account-tag-pill">{{ display(tag) }}</span>
@@ -1589,6 +1614,11 @@ function badgeClass(plan: string): string {
 
         <section v-else-if="!loading && (filter !== 'all' || keyword.trim())" class="account-filter-empty">
           <a-empty :description="t('没有匹配的账号')" />
+        </section>
+
+        <section v-else-if="!loading && hiddenAccounts.length" class="account-filter-empty">
+          <a-empty :description="t('当前账号均已隐藏，可在筛选类别中选择「已隐藏」查看')" />
+          <a-button size="small" @click="filter = 'hidden'">{{ t("查看已隐藏账号") }}</a-button>
         </section>
 
         <section v-else-if="!loading && !loadErrors.length" class="empty-wrap">
@@ -1789,6 +1819,13 @@ function badgeClass(plan: string): string {
           />
           <template #extra>{{ t("按会员页面填写，留空可清除。") }}</template>
         </a-form-item>
+        <a-form-item :label="t('隐藏账号')">
+          <div class="platform-hidden-switch">
+            <a-switch v-model="detailsForm.hidden" :aria-label="t('隐藏账号')" />
+            <span>{{ t("在默认列表中隐藏此账号") }}</span>
+          </div>
+          <template #extra>{{ t("开启后不会在默认列表显示，可在筛选类别中选择「已隐藏」查看。") }}</template>
+        </a-form-item>
       </a-form>
     </a-modal>
 
@@ -1903,7 +1940,10 @@ function badgeClass(plan: string): string {
                 <a-button size="small" @click="copyDeviceCode(login.userCode)">{{ t("复制") }}</a-button>
               </div>
               <span v-if="completing && dialogPlatform.login !== 'code'">{{ t("正在等待浏览器授权") }}</span>
-              <a-button type="outline" @click="reopenLogin">{{ t("重新打开授权页") }}</a-button>
+              <div class="platform-login-actions">
+                <a-button type="outline" @click="reopenLogin">{{ t("重新打开授权页") }}</a-button>
+                <a-button @click="copyDeviceCode(login.url)">{{ t("复制链接") }}</a-button>
+              </div>
               <a-input
                 v-if="dialogPlatform.login !== 'browser'"
                 v-model="code"
@@ -2349,5 +2389,18 @@ function badgeClass(plan: string): string {
   overflow-wrap: anywhere;
 }
 .platform-device { display: flex; gap: 10px; align-items: center; }
+.platform-login-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.platform-hidden-switch { display: inline-flex; align-items: center; gap: 10px; }
+.platform-hidden-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--color-fill-2);
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 600;
+}
 .platform-error { margin-top: 12px; }
 </style>

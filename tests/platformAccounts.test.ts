@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PlatformAccount, PlatformQuota } from "../src/services/extensions.ts";
 import {
+  isPlatformAccountHidden,
+  matchesPlatformAccountCategory,
   normalizePlatformRefreshMinutes,
   normalizePlatformSubscriptionDate,
   platformQuotaFailure,
@@ -190,4 +192,43 @@ test("自动刷新间隔允许关闭并限制输入范围", () => {
   assert.equal(normalizePlatformRefreshMinutes(10), 10);
   assert.equal(normalizePlatformRefreshMinutes(10.8), 11);
   assert.equal(normalizePlatformRefreshMinutes(1_000_000), 518_400);
+});
+
+test("插件隐藏账号在默认列表和其他类别中不显示，但在已隐藏类别中可筛选到", () => {
+  assert.equal(isPlatformAccountHidden(account("a"), false), false);
+  assert.equal(isPlatformAccountHidden(account("a"), true), true);
+  assert.equal(isPlatformAccountHidden(account("a", { hidden: false }), true), false);
+  assert.equal(isPlatformAccountHidden(account("a", { hidden: true }), false), true);
+
+  const categories = ["valid", "current", "plan:pro", "tag:主力"];
+  // Visible account matches normal filters, never matches "hidden".
+  assert.equal(matchesPlatformAccountCategory("all", false, categories), true);
+  assert.equal(matchesPlatformAccountCategory("valid", false, categories), true);
+  assert.equal(matchesPlatformAccountCategory("current", false, categories), true);
+  assert.equal(matchesPlatformAccountCategory("plan:pro", false, categories), true);
+  assert.equal(matchesPlatformAccountCategory("tag:主力", false, categories), true);
+  assert.equal(matchesPlatformAccountCategory("hidden", false, categories), false);
+
+  // Hidden account is excluded from default/normal filters, but visible under "hidden".
+  assert.equal(matchesPlatformAccountCategory("all", true, categories), false);
+  assert.equal(matchesPlatformAccountCategory("valid", true, categories), false);
+  assert.equal(matchesPlatformAccountCategory("current", true, categories), false);
+  assert.equal(matchesPlatformAccountCategory("plan:pro", true, categories), false);
+  assert.equal(matchesPlatformAccountCategory("tag:主力", true, categories), false);
+  assert.equal(matchesPlatformAccountCategory("hidden", true, categories), true);
+});
+
+test("Grok Build 合并重复记录时保留隐藏设置", () => {
+  const stale = account("old", {
+    cursorUserKey: "same", quotaError: true, quotaIssue: "reauthorize",
+    pinned: false, hidden: true, updatedAt: 100,
+  });
+  const valid = account("new", {
+    cursorUserKey: "same", updatedAt: 50,
+    quotas: [quota({ label: "套餐额度", remainingPercent: 80 })],
+  });
+  const merged = visibleCursorAccounts([stale, valid]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, "new");
+  assert.equal(merged[0].hidden, true);
 });

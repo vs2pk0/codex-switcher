@@ -147,6 +147,8 @@ pub enum Action {
         account_id: String,
         nickname: String,
         tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden: Option<bool>,
     },
     ReadJson {
         account_id: String,
